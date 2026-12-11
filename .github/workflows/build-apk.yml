@@ -48,7 +48,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+        run: ./gradlew :app:assembleDebug -PappIdOverride=com.romanmod.chronos --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
