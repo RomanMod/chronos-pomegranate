@@ -1806,7 +1806,11 @@ class ExampleUnitTest {
       eqProfiles = mapOf(
         normalizePlaylistEqKey("Аудиокнига") to audiobookEq,
         normalizePlaylistEqKey("Радио онлайн") to radioEq
-      )
+      ),
+      favoriteTrackIds = listOf("track-7", "track-42"),
+      sortMode = TrackSortMode.LONGEST_FIRST.key,
+      trackAddedAtMs = mapOf("track-7" to 1_700_000_000_000L, "track-42" to 1_700_000_100_000L),
+      trackDateMs = mapOf("track-42" to 1_650_000_000_000L)
     )
 
     val json = serializeMusicPlayerState(state)
@@ -1817,6 +1821,10 @@ class ExampleUnitTest {
     assertEquals(185_500L, restored.lastPositionMs)
     assertEquals(audiobookEq, restored.eqProfiles["аудиокнига"])
     assertEquals(radioEq, restored.eqProfiles["радио онлайн"])
+    assertEquals(listOf("track-7", "track-42"), restored.favoriteTrackIds)
+    assertEquals(TrackSortMode.LONGEST_FIRST.key, restored.sortMode)
+    assertEquals(1_700_000_100_000L, restored.trackAddedAtMs["track-42"])
+    assertEquals(1_650_000_000_000L, restored.trackDateMs["track-42"])
     assertTrue(audiobookEq.hasCustomSettings())
     assertTrue(audiobookEq.hasAdvancedAdjustments())
     assertFalse(PlaylistEqProfile().hasCustomSettings())
@@ -1828,12 +1836,150 @@ class ExampleUnitTest {
     assertNull(fallback.lastTrackId)
     assertEquals(0L, fallback.lastPositionMs)
     assertTrue(fallback.eqProfiles.isEmpty())
+    assertTrue(fallback.favoriteTrackIds.isEmpty())
+    assertEquals(TrackSortMode.DEFAULT.key, fallback.sortMode)
+    assertTrue(fallback.trackAddedAtMs.isEmpty())
+    assertTrue(fallback.trackDateMs.isEmpty())
 
-    // Playlist restore handles deleted playlist gracefully
+    // Playlist restore handles built-in and deleted playlists gracefully
     val playlists = listOf(LocalPlaylist("Радио онлайн", listOf("1")))
     assertEquals("Радио онлайн", resolveRestoredPlaylistName("радио онлайн", playlists))
+    assertEquals(FAVORITES_PLAYLIST_NAME, resolveRestoredPlaylistName("избранное", playlists))
     assertEquals("All Songs", resolveRestoredPlaylistName("Удалённый", playlists))
     assertEquals("All Songs", resolveRestoredPlaylistName("All Songs", playlists))
+  }
+
+  @Test
+  fun trackSorting_handlesAllModesDatesStreamsAndLegacyFallback() {
+    assertEquals(TrackSortMode.DEFAULT, TrackSortMode.fromKey("unknown_key"))
+    assertEquals(TrackSortMode.RECENTLY_ADDED, TrackSortMode.fromKey("recently_added"))
+
+    val y2020 = parseTrackDateTimestampMs("2020-01-15", null)
+    val y2024 = parseTrackDateTimestampMs("20240601T120000Z", null)
+    val y2018 = parseTrackDateTimestampMs(null, "2018")
+    assertNotNull(y2020)
+    assertNotNull(y2024)
+    assertNotNull(y2018)
+    assertTrue(y2024!! > y2020!! && y2020 > y2018!!)
+    assertNull(parseTrackDateTimestampMs("not-a-date", "abcd"))
+
+    val tracks = listOf(
+      LocalTrack("t_old_legacy", "Legacy Old", "A", "/a.mp3", 180_000L, "MP3"),
+      LocalTrack("t_stream", "Live Radio", "Radio", "https://example.com/live", 0L, "STREAM"),
+      LocalTrack("t_short", "Short Clip", "A", "/s.mp3", 45_000L, "MP3"),
+      LocalTrack("t_long", "Audiobook Ch1", "A", "/l.mp3", 3_600_000L, "MP3"),
+      LocalTrack("t_mid_new_date", "New Release", "A", "/n.mp3", 210_000L, "MP3")
+    )
+    val addedAt = mapOf(
+      "t_stream" to 1000L,
+      "t_short" to 2000L,
+      "t_long" to 3000L,
+      "t_mid_new_date" to 2500L
+    )
+    val dateMs = mapOf(
+      "t_short" to y2018!!,
+      "t_long" to y2020,
+      "t_mid_new_date" to y2024
+    )
+    val orderMap = tracks.withIndex().associate { (i, t) -> t.id to i }
+
+    assertEquals(
+      listOf("t_old_legacy", "t_stream", "t_short", "t_long", "t_mid_new_date"),
+      sortTracksForDisplay(tracks, TrackSortMode.DEFAULT, addedAt, dateMs, orderMap).map { it.id }
+    )
+    assertEquals(
+      listOf("t_long", "t_mid_new_date", "t_short", "t_stream", "t_old_legacy"),
+      sortTracksForDisplay(tracks, TrackSortMode.RECENTLY_ADDED, addedAt, dateMs, orderMap).map { it.id }
+    )
+    assertEquals(
+      listOf("t_mid_new_date", "t_long", "t_short", "t_stream", "t_old_legacy"),
+      sortTracksForDisplay(tracks, TrackSortMode.NEWEST_FIRST, addedAt, dateMs, orderMap).map { it.id }
+    )
+    assertEquals(
+      listOf("t_stream", "t_short", "t_long", "t_mid_new_date", "t_old_legacy"),
+      sortTracksForDisplay(tracks, TrackSortMode.OLDEST_FIRST, addedAt, dateMs, orderMap).map { it.id }
+    )
+    assertEquals(
+      listOf("t_long", "t_mid_new_date", "t_old_legacy", "t_short", "t_stream"),
+      sortTracksForDisplay(tracks, TrackSortMode.LONGEST_FIRST, addedAt, dateMs, orderMap).map { it.id }
+    )
+    assertEquals(
+      listOf("t_short", "t_old_legacy", "t_mid_new_date", "t_long", "t_stream"),
+      sortTracksForDisplay(tracks, TrackSortMode.SHORTEST_FIRST, addedAt, dateMs, orderMap).map { it.id }
+    )
+  }
+
+  @Test
+  fun trackInfo_formatsLocationsSizesAndRoundTripsSourceMap() {
+    assertEquals(
+      "Внутренняя память/Music/Mix+Live/song.mp3",
+      formatReadableSourceLocation("content://com.android.externalstorage.documents/document/primary%3AMusic%2FMix+Live%2Fsong.mp3")
+    )
+    assertEquals(
+      "SD-карта (ABCD-1234)/Audio/book.mp3",
+      formatReadableSourceLocation("content://com.android.externalstorage.documents/document/ABCD-1234%3AAudio%2Fbook.mp3")
+    )
+    assertEquals(
+      "/storage/emulated/0/Download/demo.flac",
+      formatReadableSourceLocation("file:///storage/emulated/0/Download/demo.flac")
+    )
+    assertEquals(
+      "/storage/emulated/0/Music/track.mp3",
+      formatReadableSourceLocation("content://com.android.providers.downloads.documents/document/raw%3A%2Fstorage%2Femulated%2F0%2FMusic%2Ftrack.mp3")
+    )
+    assertEquals(
+      "https://ice1.somafm.com/spacestation-128-mp3",
+      formatReadableSourceLocation("https://ice1.somafm.com/spacestation-128-mp3")
+    )
+
+    assertEquals(
+      "/data/user/0/com.romanmod.chronos/files/music",
+      resolveTrackParentFolder("/data/user/0/com.romanmod.chronos/files/music/123_song.mp3")
+    )
+    assertEquals(
+      "https://ice1.somafm.com",
+      resolveTrackParentFolder("https://ice1.somafm.com/spacestation-128-mp3")
+    )
+
+    assertEquals("—", formatFileSizeBytes(0L))
+    assertEquals("512 Б", formatFileSizeBytes(512L))
+    assertEquals("2 КБ", formatFileSizeBytes(2048L))
+    assertEquals("1.5 МБ", formatFileSizeBytes(1_572_864L))
+    assertEquals("—", formatTrackInfoDate(null))
+    assertTrue(formatTrackInfoDate(1_700_000_000_000L).contains("2023"))
+
+    val state = MusicPlayerSavedState(
+      trackSourceLocations = mapOf("t1" to "Внутренняя память/Music/t1.mp3")
+    )
+    val restored = deserializeMusicPlayerState(serializeMusicPlayerState(state))
+    assertEquals("Внутренняя память/Music/t1.mp3", restored.trackSourceLocations["t1"])
+  }
+
+  @Test
+  fun dualOutput_clampsDelaysComputesPositionsAndRoundTripsState() {
+    assertEquals(DualOutputRoutingMode.PREFERRED_SPEAKER, DualOutputRoutingMode.fromKey("invalid"))
+    assertEquals(DualOutputRoutingMode.ALARM_CHANNEL, DualOutputRoutingMode.fromKey("alarm_channel"))
+    assertEquals(DualOutputRoutingMode.RINGTONE_CHANNEL, DualOutputRoutingMode.fromKey("ringtone_channel"))
+
+    assertEquals(0, computeClampedDualSpeakerDelayMs(-50))
+    assertEquals(180, computeClampedDualSpeakerDelayMs(180))
+    assertEquals(1500, computeClampedDualSpeakerDelayMs(3000))
+
+    assertEquals(0L, computeDualOutputSpeakerPositionMs(100L, 180, 60_000L))
+    assertEquals(820L, computeDualOutputSpeakerPositionMs(1000L, 180, 60_000L))
+    assertEquals(59_800L, computeDualOutputSpeakerPositionMs(60_000L, 0, 60_000L))
+
+    val state = MusicPlayerSavedState(
+      dualOutputEnabled = true,
+      dualOutputRoutingMode = DualOutputRoutingMode.ALARM_CHANNEL.key,
+      dualOutputSpeakerDelayMs = 240,
+      dualOutputSpeakerVolume = 0.65f
+    )
+    val restored = deserializeMusicPlayerState(serializeMusicPlayerState(state))
+    assertTrue(restored.dualOutputEnabled)
+    assertEquals(DualOutputRoutingMode.ALARM_CHANNEL.key, restored.dualOutputRoutingMode)
+    assertEquals(240, restored.dualOutputSpeakerDelayMs)
+    assertEquals(0.65f, restored.dualOutputSpeakerVolume, 0.001f)
   }
 }
 

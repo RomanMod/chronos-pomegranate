@@ -19,6 +19,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -35,7 +36,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import kotlin.math.roundToInt
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -1080,8 +1085,126 @@ class ChronosViewModel : ViewModel() {
     private val _playlistEqProfiles = MutableStateFlow<Map<String, PlaylistEqProfile>>(emptyMap())
     val playlistEqProfiles: StateFlow<Map<String, PlaylistEqProfile>> = _playlistEqProfiles.asStateFlow()
 
+    private val _favoriteTrackIds = MutableStateFlow<Set<String>>(emptySet())
+    val favoriteTrackIds: StateFlow<Set<String>> = _favoriteTrackIds.asStateFlow()
+
+    private val _trackSortMode = MutableStateFlow(TrackSortMode.DEFAULT)
+    val trackSortMode: StateFlow<TrackSortMode> = _trackSortMode.asStateFlow()
+
+    private val _trackAddedAtMs = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val trackAddedAtMs: StateFlow<Map<String, Long>> = _trackAddedAtMs.asStateFlow()
+
+    private val _trackDateMs = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val trackDateMs: StateFlow<Map<String, Long>> = _trackDateMs.asStateFlow()
+
+    private val _trackSourceLocations = MutableStateFlow<Map<String, String>>(emptyMap())
+    val trackSourceLocations: StateFlow<Map<String, String>> = _trackSourceLocations.asStateFlow()
+
     private var musicStateAppContext: android.content.Context? = null
     private var lastMusicStateSaveMs: Long = 0L
+
+    private fun buildSortedActiveTracks(
+        playlistName: String,
+        tracks: List<LocalTrack>,
+        playlists: List<LocalPlaylist>
+    ): List<LocalTrack> {
+        val baseList = when (playlistName) {
+            "All Songs" -> tracks
+            FAVORITES_PLAYLIST_NAME -> tracks.filter { it.id in _favoriteTrackIds.value }
+            else -> {
+                val playlist = playlists.find { it.name == playlistName }
+                if (playlist != null) tracks.filter { it.id in playlist.trackIds } else emptyList()
+            }
+        }
+        val orderMap = tracks.withIndex().associate { (index, track) -> track.id to index }
+        return sortTracksForDisplay(
+            tracks = baseList,
+            sortMode = _trackSortMode.value,
+            trackAddedAtMs = _trackAddedAtMs.value,
+            trackDateMs = _trackDateMs.value,
+            originalOrderIndex = orderMap
+        )
+    }
+
+    fun setTrackSortMode(mode: TrackSortMode) {
+        if (_trackSortMode.value == mode) return
+        val currentTrackId = _activeTracks.value.getOrNull(_currentTrackIndex.value)?.id
+        _trackSortMode.value = mode
+        val sortedActive = buildSortedActiveTracks(
+            playlistName = _activePlaylistName.value,
+            tracks = _localTracks.value,
+            playlists = _localPlaylists.value
+        )
+        _activeTracks.value = sortedActive
+        _currentTrackIndex.value = if (currentTrackId != null) {
+            sortedActive.indexOfFirst { it.id == currentTrackId }
+        } else {
+            -1
+        }
+        saveMusicPlaybackState()
+    }
+
+    private fun tryReadSourceModifiedMs(context: android.content.Context, uri: android.net.Uri): Long? {
+        return try {
+            when (uri.scheme?.lowercase()) {
+                "file" -> {
+                    val path = uri.path ?: return null
+                    val mod = java.io.File(path).lastModified()
+                    if (mod > 0L) mod else null
+                }
+                "content" -> {
+                    var result: Long? = null
+                    val docCol = android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                    val mediaCol = android.provider.MediaStore.MediaColumns.DATE_MODIFIED
+                    context.contentResolver.query(uri, arrayOf(docCol, mediaCol), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val docIdx = cursor.getColumnIndex(docCol)
+                            if (docIdx != -1 && !cursor.isNull(docIdx)) {
+                                val ms = cursor.getLong(docIdx)
+                                if (ms > 0L) result = ms
+                            }
+                            if (result == null) {
+                                val mediaIdx = cursor.getColumnIndex(mediaCol)
+                                if (mediaIdx != -1 && !cursor.isNull(mediaIdx)) {
+                                    val raw = cursor.getLong(mediaIdx)
+                                    // MediaStore DATE_MODIFIED is in seconds
+                                    if (raw > 0L) result = if (raw < 10_000_000_000L) raw * 1000L else raw
+                                }
+                            }
+                        }
+                    }
+                    result
+                }
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun toggleFavoriteTrack(trackId: String) {
+        val currentFavs = _favoriteTrackIds.value.toMutableSet()
+        if (!currentFavs.add(trackId)) {
+            currentFavs.remove(trackId)
+        }
+        _favoriteTrackIds.value = currentFavs
+
+        if (_activePlaylistName.value == FAVORITES_PLAYLIST_NAME) {
+            val currentTrackId = _activeTracks.value.getOrNull(_currentTrackIndex.value)?.id
+            val updatedActive = buildSortedActiveTracks(
+                playlistName = FAVORITES_PLAYLIST_NAME,
+                tracks = _localTracks.value,
+                playlists = _localPlaylists.value
+            )
+            _activeTracks.value = updatedActive
+            _currentTrackIndex.value = if (currentTrackId != null) {
+                updatedActive.indexOfFirst { it.id == currentTrackId }
+            } else {
+                -1
+            }
+        }
+        saveMusicPlaybackState()
+    }
 
     private fun buildCurrentEqProfile(): PlaylistEqProfile {
         return PlaylistEqProfile(
@@ -1122,7 +1245,16 @@ class ChronosViewModel : ViewModel() {
             activePlaylistName = _activePlaylistName.value,
             lastTrackId = currentTrack?.id,
             lastPositionMs = savedPos,
-            eqProfiles = _playlistEqProfiles.value
+            eqProfiles = _playlistEqProfiles.value,
+            favoriteTrackIds = _favoriteTrackIds.value.toList(),
+            sortMode = _trackSortMode.value.key,
+            trackAddedAtMs = _trackAddedAtMs.value,
+            trackDateMs = _trackDateMs.value,
+            trackSourceLocations = _trackSourceLocations.value,
+            dualOutputEnabled = _dualOutputEnabled.value,
+            dualOutputRoutingMode = _dualOutputRoutingMode.value.key,
+            dualOutputSpeakerDelayMs = _dualOutputSpeakerDelayMs.value,
+            dualOutputSpeakerVolume = _dualOutputSpeakerVolume.value
         )
         saveMusicPlayerState(ctx, state)
     }
@@ -1804,9 +1936,230 @@ class ChronosViewModel : ViewModel() {
     }
 
     private var musicPlayer: android.media.MediaPlayer? = null
+    private var speakerEchoPlayer: android.media.MediaPlayer? = null
+    private var speakerEchoDelayJob: kotlinx.coroutines.Job? = null
     private val _musicPlayerVolume = MutableStateFlow(0.85f)
     val musicPlayerVolume: StateFlow<Float> = _musicPlayerVolume.asStateFlow()
     private var previousNonZeroVolume: Float = 0.85f
+
+    private val _dualOutputEnabled = MutableStateFlow(false)
+    val dualOutputEnabled: StateFlow<Boolean> = _dualOutputEnabled.asStateFlow()
+
+    private val _dualOutputRoutingMode = MutableStateFlow(DualOutputRoutingMode.PREFERRED_SPEAKER)
+    val dualOutputRoutingMode: StateFlow<DualOutputRoutingMode> = _dualOutputRoutingMode.asStateFlow()
+
+    private val _dualOutputSpeakerDelayMs = MutableStateFlow(180)
+    val dualOutputSpeakerDelayMs: StateFlow<Int> = _dualOutputSpeakerDelayMs.asStateFlow()
+
+    private val _dualOutputSpeakerVolume = MutableStateFlow(1.0f)
+    val dualOutputSpeakerVolume: StateFlow<Float> = _dualOutputSpeakerVolume.asStateFlow()
+
+    private val _dualOutputStatusText = MutableStateFlow("Выключено • можно проверить при подключённой BT-колонке")
+    val dualOutputStatusText: StateFlow<String> = _dualOutputStatusText.asStateFlow()
+
+    fun refreshDualOutputStatus(context: android.content.Context) {
+        val snapshot = DualAudioOutputHelper.inspectDevices(context)
+        _dualOutputStatusText.value = if (_dualOutputEnabled.value && speakerEchoPlayer != null) {
+            val routed = DualAudioOutputHelper.describeRoutedPair(musicPlayer, speakerEchoPlayer)
+            "${snapshot.summaryText}\n$routed"
+        } else {
+            snapshot.summaryText
+        }
+    }
+
+    fun setDualOutputEnabled(context: android.content.Context, enabled: Boolean) {
+        _dualOutputEnabled.value = enabled
+        saveMusicPlaybackState()
+        if (!enabled) {
+            releaseSpeakerEchoPlayer()
+            refreshDualOutputStatus(context)
+            return
+        }
+        val track = _activeTracks.value.getOrNull(_currentTrackIndex.value)
+        if (_isPlayingMusic.value && track != null) {
+            val isStream = track.path.startsWith("http://") || track.path.startsWith("https://")
+            DualAudioOutputHelper.applyPrimaryBluetoothAttributes(
+                musicPlayer ?: return,
+                context,
+                preferBt = true
+            )
+            val currentPos = try {
+                musicPlayer?.currentPosition?.toLong() ?: _musicProgressMs.value
+            } catch (_: Exception) {
+                _musicProgressMs.value
+            }
+            startSpeakerEchoPlayer(context, track, currentPos, isStream)
+        } else {
+            refreshDualOutputStatus(context)
+        }
+    }
+
+    fun setDualOutputRoutingMode(context: android.content.Context, mode: DualOutputRoutingMode) {
+        if (_dualOutputRoutingMode.value == mode) return
+        _dualOutputRoutingMode.value = mode
+        saveMusicPlaybackState()
+        val track = _activeTracks.value.getOrNull(_currentTrackIndex.value)
+        if (_dualOutputEnabled.value && _isPlayingMusic.value && track != null) {
+            val isStream = track.path.startsWith("http://") || track.path.startsWith("https://")
+            val currentPos = try {
+                musicPlayer?.currentPosition?.toLong() ?: _musicProgressMs.value
+            } catch (_: Exception) {
+                _musicProgressMs.value
+            }
+            startSpeakerEchoPlayer(context, track, currentPos, isStream)
+        } else {
+            refreshDualOutputStatus(context)
+        }
+    }
+
+    fun setDualOutputSpeakerDelayMs(delayMs: Int) {
+        val clamped = computeClampedDualSpeakerDelayMs(delayMs)
+        _dualOutputSpeakerDelayMs.value = clamped
+        saveMusicPlaybackState()
+        if (!_dualOutputEnabled.value) return
+        val echo = speakerEchoPlayer ?: return
+        if (!isCurrentTrackStream && _isPlayingMusic.value) {
+            try {
+                val primaryPos = musicPlayer?.currentPosition?.toLong() ?: _musicProgressMs.value
+                val targetPos = computeDualOutputSpeakerPositionMs(primaryPos, clamped, _musicDurationMs.value)
+                echo.seekTo(targetPos.toInt())
+                if (!echo.isPlaying) {
+                    speakerEchoDelayJob?.cancel()
+                    val waitMs = (clamped - primaryPos).coerceAtLeast(0L)
+                    if (waitMs > 0L) {
+                        speakerEchoDelayJob = viewModelScope.launch(Dispatchers.Main) {
+                            delay(waitMs)
+                            if (_dualOutputEnabled.value && _isPlayingMusic.value) {
+                                try {
+                                    speakerEchoPlayer?.start()
+                                } catch (_: Exception) {}
+                            }
+                        }
+                    } else {
+                        echo.start()
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun setDualOutputSpeakerVolume(volume: Float) {
+        _dualOutputSpeakerVolume.value = volume.coerceIn(0f, 1f)
+        applyVolumeAndBalance()
+        saveMusicPlaybackState()
+    }
+
+    private fun releaseSpeakerEchoPlayer() {
+        speakerEchoDelayJob?.cancel()
+        speakerEchoDelayJob = null
+        try {
+            speakerEchoPlayer?.stop()
+        } catch (_: Exception) {}
+        try {
+            speakerEchoPlayer?.release()
+        } catch (_: Exception) {}
+        speakerEchoPlayer = null
+    }
+
+    private fun applySpeakerEchoVolume() {
+        val baseVol = computePerceptualAudioGain(_musicPlayerVolume.value)
+        val vol = (baseVol * _dualOutputSpeakerVolume.value.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+        try {
+            speakerEchoPlayer?.setVolume(vol, vol)
+        } catch (_: Exception) {}
+    }
+
+    private fun startSpeakerEchoPlayer(
+        context: android.content.Context,
+        track: LocalTrack,
+        primaryPosMs: Long,
+        isStream: Boolean
+    ) {
+        releaseSpeakerEchoPlayer()
+        if (!_dualOutputEnabled.value) return
+        val appContext = context.applicationContext
+        val mode = _dualOutputRoutingMode.value
+        val delayMs = computeClampedDualSpeakerDelayMs(_dualOutputSpeakerDelayMs.value)
+        val isUri = track.path.startsWith("content://") || track.path.startsWith("file://")
+
+        try {
+            val echo = android.media.MediaPlayer()
+            speakerEchoPlayer = echo
+            DualAudioOutputHelper.applySpeakerAttributes(echo, appContext, mode)
+            if (isUri) {
+                echo.setDataSource(appContext, android.net.Uri.parse(track.path))
+            } else {
+                echo.setDataSource(track.path)
+            }
+            echo.setOnErrorListener { _, what, extra ->
+                releaseSpeakerEchoPlayer()
+                _dualOutputStatusText.value = "Второй поток отклонён системой (код $what/$extra). Попробуйте «Канал Alarm»."
+                true
+            }
+            echo.setOnCompletionListener {
+                releaseSpeakerEchoPlayer()
+            }
+
+            if (isStream) {
+                echo.setOnPreparedListener { mp ->
+                    if (speakerEchoPlayer !== mp || !_dualOutputEnabled.value || !_isPlayingMusic.value) return@setOnPreparedListener
+                    applySpeakerEchoVolume()
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && _syncPlaybackSpeed.value != 1.0f) {
+                        try {
+                            mp.playbackParams = mp.playbackParams.setSpeed(_syncPlaybackSpeed.value)
+                        } catch (_: Exception) {}
+                    }
+                    speakerEchoDelayJob?.cancel()
+                    speakerEchoDelayJob = viewModelScope.launch(Dispatchers.Main) {
+                        if (delayMs > 0) delay(delayMs.toLong())
+                        if (speakerEchoPlayer === mp && _dualOutputEnabled.value && _isPlayingMusic.value) {
+                            try {
+                                mp.start()
+                                refreshDualOutputStatus(appContext)
+                            } catch (_: Exception) {
+                                releaseSpeakerEchoPlayer()
+                            }
+                        }
+                    }
+                }
+                echo.prepareAsync()
+            } else {
+                echo.prepare()
+                applySpeakerEchoVolume()
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && _syncPlaybackSpeed.value != 1.0f) {
+                    try {
+                        echo.playbackParams = echo.playbackParams.setSpeed(_syncPlaybackSpeed.value)
+                    } catch (_: Exception) {}
+                }
+                val dur = try { echo.duration.toLong() } catch (_: Exception) { _musicDurationMs.value }
+                if (primaryPosMs >= delayMs) {
+                    val target = computeDualOutputSpeakerPositionMs(primaryPosMs, delayMs, dur)
+                    if (target > 0L) {
+                        try { echo.seekTo(target.toInt()) } catch (_: Exception) {}
+                    }
+                    echo.start()
+                    refreshDualOutputStatus(appContext)
+                } else {
+                    val waitMs = (delayMs - primaryPosMs).coerceAtLeast(0L)
+                    speakerEchoDelayJob?.cancel()
+                    speakerEchoDelayJob = viewModelScope.launch(Dispatchers.Main) {
+                        if (waitMs > 0L) delay(waitMs)
+                        if (speakerEchoPlayer === echo && _dualOutputEnabled.value && _isPlayingMusic.value) {
+                            try {
+                                echo.start()
+                                refreshDualOutputStatus(appContext)
+                            } catch (_: Exception) {
+                                releaseSpeakerEchoPlayer()
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            releaseSpeakerEchoPlayer()
+            _dualOutputStatusText.value = "Не удалось запустить второй поток: ${e.localizedMessage ?: "ошибка"}"
+        }
+    }
 
     // -------------------------------------------------------------
     // MULTI-PHONE AUDIO SYNC & DELAY CONTROLS
@@ -3028,6 +3381,10 @@ class ChronosViewModel : ViewModel() {
                     val p = mp.playbackParams
                     mp.playbackParams = p.setSpeed(speed)
                 }
+                speakerEchoPlayer?.let { echo ->
+                    val p = echo.playbackParams
+                    echo.playbackParams = p.setSpeed(speed)
+                }
             }
         } catch (e: Exception) {}
     }
@@ -3052,6 +3409,7 @@ class ChronosViewModel : ViewModel() {
         try {
             musicPlayer?.setVolume(left, right)
         } catch (e: Exception) {}
+        applySpeakerEchoVolume()
     }
 
     fun playSyncClickBeep(highPitch: Boolean = false) {
@@ -3124,15 +3482,21 @@ class ChronosViewModel : ViewModel() {
 
         val savedState = loadMusicPlayerState(context)
         _playlistEqProfiles.value = savedState.eqProfiles
+        val validIds = tracks.mapTo(mutableSetOf()) { it.id }
+        _favoriteTrackIds.value = savedState.favoriteTrackIds.filterTo(mutableSetOf()) { it in validIds }
+        _trackSortMode.value = TrackSortMode.fromKey(savedState.sortMode)
+        _trackAddedAtMs.value = savedState.trackAddedAtMs.filterKeys { it in validIds }
+        _trackDateMs.value = savedState.trackDateMs.filterKeys { it in validIds }
+        _trackSourceLocations.value = savedState.trackSourceLocations.filterKeys { it in validIds }
+        _dualOutputEnabled.value = savedState.dualOutputEnabled
+        _dualOutputRoutingMode.value = DualOutputRoutingMode.fromKey(savedState.dualOutputRoutingMode)
+        _dualOutputSpeakerDelayMs.value = computeClampedDualSpeakerDelayMs(savedState.dualOutputSpeakerDelayMs)
+        _dualOutputSpeakerVolume.value = savedState.dualOutputSpeakerVolume.coerceIn(0f, 1f)
+        refreshDualOutputStatus(context)
 
         val restoredPlaylist = resolveRestoredPlaylistName(savedState.activePlaylistName, playlists)
         _activePlaylistName.value = restoredPlaylist
-        val activeList = if (restoredPlaylist == "All Songs") {
-            tracks
-        } else {
-            val playlist = playlists.find { it.name == restoredPlaylist }
-            if (playlist != null) tracks.filter { it.id in playlist.trackIds } else emptyList()
-        }
+        val activeList = buildSortedActiveTracks(restoredPlaylist, tracks, playlists)
         _activeTracks.value = activeList
 
         val restoredTrackIndex = if (savedState.lastTrackId != null) {
@@ -3166,6 +3530,9 @@ class ChronosViewModel : ViewModel() {
 
     fun importMusicTracks(context: android.content.Context, uris: List<android.net.Uri>) {
         val updatedTracks = _localTracks.value.toMutableList()
+        val updatedAddedAt = _trackAddedAtMs.value.toMutableMap()
+        val updatedDateMs = _trackDateMs.value.toMutableMap()
+        val updatedSourceLocations = _trackSourceLocations.value.toMutableMap()
         val musicDir = java.io.File(context.filesDir, "music")
         if (!musicDir.exists()) {
             musicDir.mkdirs()
@@ -3175,20 +3542,25 @@ class ChronosViewModel : ViewModel() {
             try {
                 val originalName = getFilenameFromUri(context, uri)
                 val cleanName = originalName.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
-                val destFile = java.io.File(musicDir, "${System.currentTimeMillis()}_$cleanName")
+                val importedAtMs = System.currentTimeMillis()
+                val destFile = java.io.File(musicDir, "${importedAtMs}_$cleanName")
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     destFile.outputStream().use { output ->
                         input.copyTo(output)
                     }
                 }
                 
-                // Get duration
+                // Get duration and release/file date
                 var duration = 0L
+                var metaDateMs: Long? = null
                 try {
                     val retriever = android.media.MediaMetadataRetriever()
                     retriever.setDataSource(destFile.absolutePath)
                     val time = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
                     duration = time?.toLongOrNull() ?: 0L
+                    val metaDate = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DATE)
+                    val metaYear = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_YEAR)
+                    metaDateMs = parseTrackDateTimestampMs(metaDate, metaYear)
                     retriever.release()
                 } catch (e: Exception) {
                     try {
@@ -3199,12 +3571,15 @@ class ChronosViewModel : ViewModel() {
                         mp.release()
                     } catch (ex: Exception) {}
                 }
+                val resolvedDateMs = metaDateMs ?: tryReadSourceModifiedMs(context, uri)
+                val sourceLocation = formatReadableSourceLocation(uri.toString())
 
                 val title = originalName.substringBeforeLast(".")
                 val ext = originalName.substringAfterLast(".").uppercase()
+                val newId = java.util.UUID.randomUUID().toString()
 
                 val newTrack = LocalTrack(
-                    id = java.util.UUID.randomUUID().toString(),
+                    id = newId,
                     title = title,
                     artist = "Local Artist",
                     path = destFile.absolutePath,
@@ -3212,18 +3587,34 @@ class ChronosViewModel : ViewModel() {
                     format = ext
                 )
                 updatedTracks.add(newTrack)
+                updatedAddedAt[newId] = importedAtMs
+                if (resolvedDateMs != null && resolvedDateMs > 0L) {
+                    updatedDateMs[newId] = resolvedDateMs
+                }
+                if (sourceLocation.isNotBlank()) {
+                    updatedSourceLocations[newId] = sourceLocation
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
 
         _localTracks.value = updatedTracks
+        _trackAddedAtMs.value = updatedAddedAt
+        _trackDateMs.value = updatedDateMs
+        _trackSourceLocations.value = updatedSourceLocations
         saveTracksToInternal(context, updatedTracks)
         
-        // Update active tracks if on All Songs
+        // Update active tracks if on All Songs while preserving playing track index
         if (_activePlaylistName.value == "All Songs") {
-            _activeTracks.value = updatedTracks
+            val currentTrackId = _activeTracks.value.getOrNull(_currentTrackIndex.value)?.id
+            val sortedActive = buildSortedActiveTracks("All Songs", updatedTracks, _localPlaylists.value)
+            _activeTracks.value = sortedActive
+            if (currentTrackId != null) {
+                _currentTrackIndex.value = sortedActive.indexOfFirst { it.id == currentTrackId }
+            }
         }
+        saveMusicPlaybackState()
     }
 
     fun playTrack(
@@ -3252,6 +3643,7 @@ class ChronosViewModel : ViewModel() {
         try {
             musicPlayer?.stop()
             musicPlayer?.release()
+            releaseSpeakerEchoPlayer()
             releaseEqualizer()
         } catch (e: Exception) {}
         
@@ -3260,6 +3652,7 @@ class ChronosViewModel : ViewModel() {
             val isStream = track.path.startsWith("http://") || track.path.startsWith("https://")
             val isUri = track.path.startsWith("content://") || track.path.startsWith("file://")
             musicPlayer = android.media.MediaPlayer().apply {
+                DualAudioOutputHelper.applyPrimaryBluetoothAttributes(this, context, _dualOutputEnabled.value)
                 if (isUri) {
                     setDataSource(context, android.net.Uri.parse(track.path))
                 } else {
@@ -3282,6 +3675,9 @@ class ChronosViewModel : ViewModel() {
                                         mp.playbackParams = mp.playbackParams.setSpeed(_syncPlaybackSpeed.value)
                                     }
                                     mp.start()
+                                    if (_dualOutputEnabled.value) {
+                                        startSpeakerEchoPlayer(context, track, 0L, isStream = true)
+                                    }
                                     _musicDurationMs.value = 0L
                                     setupEqualizer(mp.audioSessionId)
                                     startProgressUpdate()
@@ -3296,6 +3692,9 @@ class ChronosViewModel : ViewModel() {
                                 } catch (e: Exception) {}
                             }
                             mp.start()
+                            if (_dualOutputEnabled.value) {
+                                startSpeakerEchoPlayer(context, track, 0L, isStream = true)
+                            }
                             _musicDurationMs.value = 0L
                             setupEqualizer(mp.audioSessionId)
                             startProgressUpdate()
@@ -3312,18 +3711,23 @@ class ChronosViewModel : ViewModel() {
                     }
                     val trackDuration = try { duration.toLong() } catch (e: Exception) { 0L }
                     _musicDurationMs.value = trackDuration
+                    var resolvedStartMs = 0L
                     if (startPositionMs > 0L) {
                         val clampedStart = if (trackDuration > 0L) {
                             startPositionMs.coerceIn(0L, (trackDuration - 500L).coerceAtLeast(0L))
                         } else {
                             startPositionMs
                         }
+                        resolvedStartMs = clampedStart
                         try {
                             seekTo(clampedStart.toInt())
                             _musicProgressMs.value = clampedStart
                         } catch (_: Exception) {}
                     }
                     start()
+                    if (_dualOutputEnabled.value) {
+                        startSpeakerEchoPlayer(context, track, resolvedStartMs, isStream = false)
+                    }
                     setupEqualizer(audioSessionId)
                     startProgressUpdate()
                 }
@@ -3331,6 +3735,7 @@ class ChronosViewModel : ViewModel() {
                 setOnCompletionListener {
                     _isPlayingMusic.value = false
                     musicProgressJob?.cancel()
+                    releaseSpeakerEchoPlayer()
                     _musicProgressMs.value = 0L
                     
                     // Handle repeat/next
@@ -3344,6 +3749,7 @@ class ChronosViewModel : ViewModel() {
                 setOnErrorListener { _, _, _ ->
                     _isPlayingMusic.value = false
                     musicProgressJob?.cancel()
+                    releaseSpeakerEchoPlayer()
                     true
                 }
             }
@@ -3375,8 +3781,12 @@ class ChronosViewModel : ViewModel() {
     }
 
     fun pauseMusic() {
+        speakerEchoDelayJob?.cancel()
         try {
             musicPlayer?.pause()
+        } catch (e: Exception) {}
+        try {
+            speakerEchoPlayer?.pause()
         } catch (e: Exception) {}
         _isPlayingMusic.value = false
         musicProgressJob?.cancel()
@@ -3415,6 +3825,28 @@ class ChronosViewModel : ViewModel() {
         try {
             currentPlayer.start()
             _isPlayingMusic.value = true
+            if (_dualOutputEnabled.value) {
+                val track = tracks.getOrNull(_currentTrackIndex.value)
+                if (track != null) {
+                    val isStream = track.path.startsWith("http://") || track.path.startsWith("https://")
+                    val pos = try { currentPlayer.currentPosition.toLong() } catch (_: Exception) { _musicProgressMs.value }
+                    if (speakerEchoPlayer != null && !isStream) {
+                        val delayedPos = computeDualOutputSpeakerPositionMs(
+                            pos,
+                            _dualOutputSpeakerDelayMs.value,
+                            _musicDurationMs.value
+                        )
+                        try {
+                            speakerEchoPlayer?.seekTo(delayedPos.toInt())
+                            speakerEchoPlayer?.start()
+                        } catch (_: Exception) {
+                            startSpeakerEchoPlayer(context, track, pos, isStream = false)
+                        }
+                    } else {
+                        startSpeakerEchoPlayer(context, track, pos, isStream = isStream)
+                    }
+                }
+            }
             startProgressUpdate()
         } catch (e: Exception) {
             playTrack(
@@ -3434,6 +3866,16 @@ class ChronosViewModel : ViewModel() {
         try {
             musicPlayer?.seekTo(positionMs.toInt())
             _musicProgressMs.value = positionMs
+            if (_dualOutputEnabled.value && speakerEchoPlayer != null) {
+                val delayedPos = computeDualOutputSpeakerPositionMs(
+                    positionMs,
+                    _dualOutputSpeakerDelayMs.value,
+                    _musicDurationMs.value
+                )
+                try {
+                    speakerEchoPlayer?.seekTo(delayedPos.toInt())
+                } catch (_: Exception) {}
+            }
             saveMusicPlaybackState()
         } catch (e: Exception) {}
     }
@@ -3488,16 +3930,11 @@ class ChronosViewModel : ViewModel() {
     fun selectPlaylist(playlistName: String) {
         val playlistChanged = _activePlaylistName.value != playlistName
         _activePlaylistName.value = playlistName
-        if (playlistName == "All Songs") {
-            _activeTracks.value = _localTracks.value
-        } else {
-            val playlist = _localPlaylists.value.find { it.name == playlistName }
-            if (playlist != null) {
-                _activeTracks.value = _localTracks.value.filter { it.id in playlist.trackIds }
-            } else {
-                _activeTracks.value = emptyList()
-            }
-        }
+        _activeTracks.value = buildSortedActiveTracks(
+            playlistName = playlistName,
+            tracks = _localTracks.value,
+            playlists = _localPlaylists.value
+        )
         if (playlistChanged) {
             applyEqProfileForPlaylist(playlistName)
         }
@@ -3556,6 +3993,18 @@ class ChronosViewModel : ViewModel() {
         }
         _localPlaylists.value = updatedPlaylists
         savePlaylistsToInternal(context, updatedPlaylists)
+        if (trackId in _favoriteTrackIds.value) {
+            _favoriteTrackIds.value = _favoriteTrackIds.value - trackId
+        }
+        if (trackId in _trackAddedAtMs.value) {
+            _trackAddedAtMs.value = _trackAddedAtMs.value - trackId
+        }
+        if (trackId in _trackDateMs.value) {
+            _trackDateMs.value = _trackDateMs.value - trackId
+        }
+        if (trackId in _trackSourceLocations.value) {
+            _trackSourceLocations.value = _trackSourceLocations.value - trackId
+        }
 
         // Reset if currently playing this track
         val active = _activeTracks.value
@@ -3600,6 +4049,9 @@ class ChronosViewModel : ViewModel() {
         val existingIndex = currentPlaylists.indexOfFirst { it.name.equals(playlistName, ignoreCase = true) }
 
         val updatedTracks = _localTracks.value.toMutableList()
+        val updatedAddedAt = _trackAddedAtMs.value.toMutableMap()
+        val updatedSourceLocations = _trackSourceLocations.value.toMutableMap()
+        val importBatchMs = System.currentTimeMillis()
         val importedTrackIds = mutableListOf<String>()
 
         for ((title, url) in parsed) {
@@ -3609,21 +4061,27 @@ class ChronosViewModel : ViewModel() {
             } else {
                 val newId = java.util.UUID.randomUUID().toString()
                 val isNetworkStream = url.startsWith("http://") || url.startsWith("https://")
-                val ext = url.substringBefore('?').substringAfterLast(".", missingDelimiterValue = "").uppercase().take(4)
+                val pathSegment = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                val rawExt = pathSegment.substringAfterLast(".", missingDelimiterValue = "").uppercase()
+                val validExt = if (rawExt.length in 2..4 && rawExt.all { it.isLetterOrDigit() }) rawExt else null
                 val newTrack = LocalTrack(
                     id = newId,
                     title = ExternalMediaIntent.sanitizeStorageField(title),
                     artist = if (isNetworkStream) "Radio Stream" else "Imported Stream",
                     path = url,
                     durationMs = 0L,
-                    format = if (ext.length in 2..4) ext else "MP3"
+                    format = validExt ?: if (isNetworkStream) "STREAM" else "MP3"
                 )
                 updatedTracks.add(newTrack)
+                updatedAddedAt[newId] = importBatchMs + importedTrackIds.size
+                updatedSourceLocations[newId] = "Плейлист: $filename"
                 importedTrackIds.add(newId)
             }
         }
 
         _localTracks.value = updatedTracks
+        _trackAddedAtMs.value = updatedAddedAt
+        _trackSourceLocations.value = updatedSourceLocations
         saveTracksToInternal(context, updatedTracks)
 
         val newPlaylist = LocalPlaylist(playlistName, importedTrackIds)
@@ -3728,6 +4186,7 @@ class ChronosViewModel : ViewModel() {
                 var duration = 0L
                 var metaTitle: String? = null
                 var metaArtist: String? = null
+                var metaDateMs: Long? = null
                 if (copied) {
                     try {
                         val retriever = android.media.MediaMetadataRetriever()
@@ -3735,10 +4194,15 @@ class ChronosViewModel : ViewModel() {
                         duration = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                         metaTitle = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
                         metaArtist = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                        val metaDate = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DATE)
+                        val metaYear = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_YEAR)
+                        metaDateMs = parseTrackDateTimestampMs(metaDate, metaYear)
                         retriever.release()
                     } catch (_: Exception) {
                     }
                 }
+                val resolvedDateMs = metaDateMs ?: tryReadSourceModifiedMs(appContext, uri)
+                val importedAtMs = System.currentTimeMillis()
 
                 val resolvedTitle = ExternalMediaIntent.sanitizeStorageField(
                     metaTitle?.takeIf { it.isNotBlank() }
@@ -3764,14 +4228,15 @@ class ChronosViewModel : ViewModel() {
                         existingTracks.indexOfFirst { it.path == targetPath }
                     }
 
-                    val targetIndex = if (duplicateIdx != -1) {
+                    val targetTrackId = if (duplicateIdx != -1) {
                         if (copied) {
                             ExternalMediaIntent.deleteFileSafely(destFile.absolutePath)
                         }
-                        duplicateIdx
+                        existingTracks[duplicateIdx].id
                     } else {
+                        val newId = java.util.UUID.randomUUID().toString()
                         val newTrack = LocalTrack(
-                            id = java.util.UUID.randomUUID().toString(),
+                            id = newId,
                             title = resolvedTitle,
                             artist = resolvedArtist,
                             path = targetPath,
@@ -3780,15 +4245,25 @@ class ChronosViewModel : ViewModel() {
                         )
                         existingTracks.add(newTrack)
                         _localTracks.value = existingTracks
+                        _trackAddedAtMs.value = _trackAddedAtMs.value + (newId to importedAtMs)
+                        if (resolvedDateMs != null && resolvedDateMs > 0L) {
+                            _trackDateMs.value = _trackDateMs.value + (newId to resolvedDateMs)
+                        }
+                        val sourceLoc = formatReadableSourceLocation(uri.toString())
+                        if (sourceLoc.isNotBlank()) {
+                            _trackSourceLocations.value = _trackSourceLocations.value + (newId to sourceLoc)
+                        }
                         saveTracksToInternal(appContext, existingTracks)
-                        existingTracks.lastIndex
+                        newId
                     }
 
                     if (_activePlaylistName.value != "All Songs") {
                         _activePlaylistName.value = "All Songs"
                         applyEqProfileForPlaylist("All Songs")
                     }
-                    _activeTracks.value = existingTracks
+                    val sortedActive = buildSortedActiveTracks("All Songs", existingTracks, _localPlaylists.value)
+                    _activeTracks.value = sortedActive
+                    val targetIndex = sortedActive.indexOfFirst { it.id == targetTrackId }.coerceAtLeast(0)
                     playTrack(appContext, targetIndex)
                 }
             } catch (e: Exception) {
@@ -3810,6 +4285,7 @@ class ChronosViewModel : ViewModel() {
 
     override fun onCleared() {
         saveMusicPlaybackState()
+        releaseSpeakerEchoPlayer()
         super.onCleared()
         stopwatchJob?.cancel()
         timerJob?.cancel()
@@ -15697,34 +16173,64 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
         }
     }
 
+    val favoriteTrackIds by viewModel.favoriteTrackIds.collectAsStateWithLifecycle()
+    val trackSortMode by viewModel.trackSortMode.collectAsStateWithLifecycle()
+    val trackAddedAtMs by viewModel.trackAddedAtMs.collectAsStateWithLifecycle()
+    val trackDateMs by viewModel.trackDateMs.collectAsStateWithLifecycle()
+    val trackSourceLocations by viewModel.trackSourceLocations.collectAsStateWithLifecycle()
+    var showSortMenu by remember { mutableStateOf(false) }
+    var trackForInfoDialog by remember { mutableStateOf<LocalTrack?>(null) }
+    var libraryHeaderVisibleFraction by rememberSaveable { mutableStateOf(1f) }
+    var libraryHeaderFullHeightPx by remember { mutableStateOf(0) }
+    var isDraggingLibraryHeader by remember { mutableStateOf(false) }
+
+    val effectiveTabHeaderFraction = if (activeTab == 1) libraryHeaderVisibleFraction else 1f
+    val verticalOuterPadding = if (activeTab == 1 && libraryHeaderVisibleFraction < 0.2f) 6.dp else 16.dp
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF070709))
-            .padding(16.dp),
+            .padding(horizontal = 16.dp, vertical = verticalOuterPadding),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Tab Headers (Now Playing vs Library) + Wiki button
-        Row(
+        // Tab Headers (Now Playing vs Library) — smoothly collapsible on Library tab
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 16.dp)
-                .background(Color(0xFF131317), RoundedCornerShape(12.dp))
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
+                .clipToBounds()
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+                    val visibleHeight = (placeable.height * effectiveTabHeaderFraction).roundToInt().coerceIn(0, placeable.height)
+                    layout(placeable.width, visibleHeight) {
+                        placeable.placeRelative(0, visibleHeight - placeable.height)
+                    }
+                }
         ) {
-            TabButton(
-                title = "Now Playing",
-                active = activeTab == 0,
-                onClick = { activeTab = 0 },
-                modifier = Modifier.weight(1f)
-            )
-            TabButton(
-                title = "Music Library",
-                active = activeTab == 1,
-                onClick = { activeTab = 1 },
-                modifier = Modifier.weight(1f)
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .background(Color(0xFF131317), RoundedCornerShape(12.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                TabButton(
+                    title = "Now Playing",
+                    active = activeTab == 0,
+                    onClick = {
+                        activeTab = 0
+                        libraryHeaderVisibleFraction = 1f
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                TabButton(
+                    title = "Music Library",
+                    active = activeTab == 1,
+                    onClick = { activeTab = 1 },
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
 
         if (activeTab == 0) {
@@ -15818,19 +16324,49 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(horizontal = 16.dp)
                 ) {
-                    Surface(
-                        color = Color(0xFF132838),
-                        shape = RoundedCornerShape(12.dp),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00FFCC).copy(alpha = 0.35f)),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.padding(bottom = 8.dp)
                     ) {
-                        Text(
-                            text = "Плейлист: $activePlaylistName",
-                            color = Color(0xFF00FFCC),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
+                        Surface(
+                            color = Color(0xFF132838),
+                            shape = RoundedCornerShape(12.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00FFCC).copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = "Плейлист: $activePlaylistName",
+                                color = Color(0xFF00FFCC),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                        if (currentTrack != null) {
+                            val isCurrentFav = currentTrack.id in favoriteTrackIds
+                            IconButton(
+                                onClick = { viewModel.toggleFavoriteTrack(currentTrack.id) },
+                                modifier = Modifier.testTag("now_playing_favorite_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isCurrentFav) Icons.Default.Star else Icons.Default.StarBorder,
+                                    contentDescription = if (isCurrentFav) "Убрать из Избранного" else "Добавить в Избранное",
+                                    tint = if (isCurrentFav) Color(0xFFFFD54F) else Color(0xFF8F9194),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { trackForInfoDialog = currentTrack },
+                                modifier = Modifier.testTag("now_playing_info_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Info,
+                                    contentDescription = "Информация о треке",
+                                    tint = Color(0xFF8F9194),
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                        }
                     }
                     Text(
                         text = currentTrack?.title ?: "No Song Selected",
@@ -16310,6 +16846,27 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                     }
                 }
 
+                Spacer(modifier = Modifier.height(12.dp))
+
+                val dualOutputEnabled by viewModel.dualOutputEnabled.collectAsStateWithLifecycle()
+                val dualOutputRoutingMode by viewModel.dualOutputRoutingMode.collectAsStateWithLifecycle()
+                val dualOutputSpeakerDelayMs by viewModel.dualOutputSpeakerDelayMs.collectAsStateWithLifecycle()
+                val dualOutputSpeakerVolume by viewModel.dualOutputSpeakerVolume.collectAsStateWithLifecycle()
+                val dualOutputStatusText by viewModel.dualOutputStatusText.collectAsStateWithLifecycle()
+
+                DualAudioOutputCard(
+                    enabled = dualOutputEnabled,
+                    routingMode = dualOutputRoutingMode,
+                    speakerDelayMs = dualOutputSpeakerDelayMs,
+                    speakerVolume = dualOutputSpeakerVolume,
+                    statusText = dualOutputStatusText,
+                    onToggleEnabled = { viewModel.setDualOutputEnabled(context, it) },
+                    onSelectRoutingMode = { viewModel.setDualOutputRoutingMode(context, it) },
+                    onChangeSpeakerDelayMs = { viewModel.setDualOutputSpeakerDelayMs(it) },
+                    onChangeSpeakerVolume = { viewModel.setDualOutputSpeakerVolume(it) },
+                    onRefreshStatus = { viewModel.refreshDualOutputStatus(context) }
+                )
+
                 if (isSyncModalOpen) {
                     AudioSyncStudioDialog(
                         viewModel = viewModel,
@@ -16330,109 +16887,263 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
         } else {
             // Tab 1: Library Screen
             Column(modifier = Modifier.fillMaxSize()) {
-                
-                // Add Music and Playlist Upload Row
-                Row(
+                // Collapsible upper zone (Add Audio, Import Playlist, Playlists chips)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .clipToBounds()
+                        .layout { measurable, constraints ->
+                            val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+                            if (placeable.height > 0) {
+                                libraryHeaderFullHeightPx = placeable.height
+                            }
+                            val visibleHeight = (placeable.height * libraryHeaderVisibleFraction).roundToInt().coerceIn(0, placeable.height)
+                            layout(placeable.width, visibleHeight) {
+                                placeable.placeRelative(0, visibleHeight - placeable.height)
+                            }
+                        }
                 ) {
-                    Button(
-                        onClick = { filePickerLauncher.launch("audio/*") },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF1F1F29),
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("import_music_button")
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add Audio", fontSize = 13.sp)
-                    }
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Add Music and Playlist Upload Row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { filePickerLauncher.launch("audio/*") },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF1F1F29),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("import_music_button")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Add Audio", fontSize = 13.sp)
+                            }
 
-                    Button(
-                        onClick = { playlistPickerLauncher.launch("*/*") },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF1F1F29),
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier.weight(1.1f)
-                    ) {
-                        Icon(Icons.Default.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Import Playlist", fontSize = 13.sp)
-                    }
-                }
+                            Button(
+                                onClick = { playlistPickerLauncher.launch("*/*") },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF1F1F29),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.weight(1.1f)
+                            ) {
+                                Icon(Icons.Default.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Import Playlist", fontSize = 13.sp)
+                            }
+                        }
 
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // Playlists Horizontal Selector Chips List
-                Text(
-                    text = "PLAYLISTS",
-                    color = Color(0xFF8F9194),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
-                )
-
-                val playlistEqProfiles by viewModel.playlistEqProfiles.collectAsStateWithLifecycle()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(bottom = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // "All Songs" Chip
-                    PlaylistChip(
-                        name = "All Songs",
-                        selected = activePlaylistName == "All Songs",
-                        hasEqProfile = playlistEqProfiles[normalizePlaylistEqKey("All Songs")]?.hasCustomSettings() == true,
-                        onClick = { viewModel.selectPlaylist("All Songs") }
-                    )
-
-                    // Custom Playlists
-                    for (playlist in localPlaylists) {
-                        PlaylistChip(
-                            name = playlist.name,
-                            selected = activePlaylistName == playlist.name,
-                            hasEqProfile = playlistEqProfiles[normalizePlaylistEqKey(playlist.name)]?.hasCustomSettings() == true,
-                            onClick = { viewModel.selectPlaylist(playlist.name) }
+                        // Playlists Horizontal Selector Chips List
+                        Text(
+                            text = "PLAYLISTS",
+                            color = Color(0xFF8F9194),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
                         )
-                    }
 
-                    // Create New Playlist Chip Button
-                    IconButton(
-                        onClick = { showCreatePlaylistDialog = true },
-                        modifier = Modifier
-                            .background(Color(0xFF1E293B), CircleShape)
-                            .size(36.dp)
-                            .testTag("add_playlist_button")
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = "Create Playlist", tint = Color(0xFF00FFCC))
+                        val playlistEqProfiles by viewModel.playlistEqProfiles.collectAsStateWithLifecycle()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // "All Songs" Chip
+                            PlaylistChip(
+                                name = "All Songs",
+                                selected = activePlaylistName == "All Songs",
+                                hasEqProfile = playlistEqProfiles[normalizePlaylistEqKey("All Songs")]?.hasCustomSettings() == true,
+                                onClick = { viewModel.selectPlaylist("All Songs") }
+                            )
+
+                            // Built-in "Избранное" Chip
+                            val favLabel = if (favoriteTrackIds.isNotEmpty()) {
+                                "$FAVORITES_PLAYLIST_NAME (${favoriteTrackIds.size})"
+                            } else {
+                                FAVORITES_PLAYLIST_NAME
+                            }
+                            PlaylistChip(
+                                name = favLabel,
+                                selected = activePlaylistName == FAVORITES_PLAYLIST_NAME,
+                                hasEqProfile = playlistEqProfiles[normalizePlaylistEqKey(FAVORITES_PLAYLIST_NAME)]?.hasCustomSettings() == true,
+                                isFavorites = true,
+                                onClick = { viewModel.selectPlaylist(FAVORITES_PLAYLIST_NAME) }
+                            )
+
+                            // Custom Playlists
+                            for (playlist in localPlaylists) {
+                                PlaylistChip(
+                                    name = playlist.name,
+                                    selected = activePlaylistName == playlist.name,
+                                    hasEqProfile = playlistEqProfiles[normalizePlaylistEqKey(playlist.name)]?.hasCustomSettings() == true,
+                                    onClick = { viewModel.selectPlaylist(playlist.name) }
+                                )
+                            }
+
+                            // Create New Playlist Chip Button
+                            IconButton(
+                                onClick = { showCreatePlaylistDialog = true },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .background(Color(0xFF1E293B), CircleShape)
+                                    .testTag("add_playlist_button")
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "Create Playlist", tint = Color(0xFF00FFCC))
+                            }
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Songs list corresponding to the selected playlist
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                // Draggable resize handle bar between upper controls and track list
+                val isCollapsed = libraryHeaderVisibleFraction < 0.3f
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isDraggingLibraryHeader) Color(0xFF142129) else Color(0xFF0C0C11))
+                        .border(
+                            width = 1.dp,
+                            color = if (isDraggingLibraryHeader) Color(0xFF00FFCC).copy(alpha = 0.55f) else Color(0xFF1F2028),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragStart = { isDraggingLibraryHeader = true },
+                                onDragEnd = {
+                                    isDraggingLibraryHeader = false
+                                    libraryHeaderVisibleFraction = when {
+                                        libraryHeaderVisibleFraction < 0.14f -> 0f
+                                        libraryHeaderVisibleFraction > 0.86f -> 1f
+                                        else -> libraryHeaderVisibleFraction
+                                    }
+                                },
+                                onDragCancel = { isDraggingLibraryHeader = false },
+                                onVerticalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val totalPx = (libraryHeaderFullHeightPx + 140).coerceAtLeast(220)
+                                    libraryHeaderVisibleFraction =
+                                        (libraryHeaderVisibleFraction + dragAmount / totalPx.toFloat()).coerceIn(0f, 1f)
+                                }
+                            )
+                        }
+                        .clickable {
+                            libraryHeaderVisibleFraction = if (isCollapsed) 1f else 0f
+                        }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("library_header_drag_handle")
                 ) {
-                    Text(
-                        text = "$activePlaylistName (${activeTracks.size})",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                    // Centered pill handle
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 1.dp)
+                            .width(42.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (isDraggingLibraryHeader) Color(0xFF00FFCC) else Color(0xFF3E414C))
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.Center)
+                            .padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "$activePlaylistName (${activeTracks.size})",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Box {
+                                IconButton(
+                                    onClick = { showSortMenu = true },
+                                    modifier = Modifier.testTag("library_sort_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Sort,
+                                        contentDescription = "Сортировка треков: ${trackSortMode.label}",
+                                        tint = if (trackSortMode != TrackSortMode.DEFAULT) Color(0xFF00FFCC) else Color(0xFFCACDD4),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showSortMenu,
+                                    onDismissRequest = { showSortMenu = false },
+                                    modifier = Modifier.background(Color(0xFF1A1A24))
+                                ) {
+                                    Text(
+                                        text = "Сортировка",
+                                        color = Color(0xFF8F9194),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                    for (mode in TrackSortMode.entries) {
+                                        val isSelected = mode == trackSortMode
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = mode.label,
+                                                    color = if (isSelected) Color(0xFF00FFCC) else Color.White,
+                                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                showSortMenu = false
+                                                viewModel.setTrackSortMode(mode)
+                                            },
+                                            trailingIcon = if (isSelected) {
+                                                {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Check,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFF00FFCC),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = if (isCollapsed) "Развернуть" else "Свернуть",
+                                color = Color(0xFF8F9194),
+                                fontSize = 11.sp
+                            )
+                            Icon(
+                                imageVector = if (isCollapsed) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                                contentDescription = if (isCollapsed) "Показать панель плейлистов" else "Скрыть панель плейлистов",
+                                tint = Color(0xFF00FFCC),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
 
                 if (activeTracks.isEmpty()) {
                     Box(
@@ -16446,21 +17157,25 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                             modifier = Modifier.padding(24.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.MusicNote,
+                                imageVector = if (activePlaylistName == FAVORITES_PLAYLIST_NAME) Icons.Default.StarBorder else Icons.Default.MusicNote,
                                 contentDescription = null,
                                 tint = Color(0xFF2E2E38),
                                 modifier = Modifier.size(64.dp)
                             )
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "This playlist is empty",
+                                text = if (activePlaylistName == FAVORITES_PLAYLIST_NAME) "В Избранном пока пусто" else "This playlist is empty",
                                 color = Color(0xFF8F9194),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Import music files (MP3, WAV, FLAC) or custom playlist files (.m3u, .pls) to populate your library.",
+                                text = if (activePlaylistName == FAVORITES_PLAYLIST_NAME) {
+                                    "Нажмите ☆ рядом с понравившимся треком или радиостанцией, чтобы добавить в закладки."
+                                } else {
+                                    "Import music files (MP3, WAV, FLAC) or custom playlist files (.m3u, .pls) to populate your library."
+                                },
                                 color = Color(0xFF5A5A65),
                                 fontSize = 13.sp,
                                 textAlign = TextAlign.Center
@@ -16472,14 +17187,20 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        itemsIndexed(activeTracks) { index, track ->
+                        itemsIndexed(
+                            items = activeTracks,
+                            key = { _, track -> track.id }
+                        ) { index, track ->
                             val isThisTrackPlaying = (activePlaylistName == viewModel.activePlaylistName.value && index == currentTrackIndex && isPlayingMusic)
                             TrackRow(
                                 track = track,
                                 index = index + 1,
                                 isPlaying = isThisTrackPlaying,
+                                isFavorite = track.id in favoriteTrackIds,
                                 playlists = localPlaylists,
                                 onClick = { viewModel.playTrack(context, index) },
+                                onShowInfo = { trackForInfoDialog = track },
+                                onToggleFavorite = { viewModel.toggleFavoriteTrack(track.id) },
                                 onAddToPlaylist = { playlistName ->
                                     viewModel.addTrackToPlaylist(context, playlistName, track.id)
                                 },
@@ -16532,6 +17253,25 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
             containerColor = Color(0xFF131317)
         )
     }
+
+    // Track info & location dialog
+    trackForInfoDialog?.let { inspectedTrack ->
+        val memberPlaylists = remember(inspectedTrack.id, localPlaylists, favoriteTrackIds) {
+            buildList {
+                add("Все треки")
+                if (inspectedTrack.id in favoriteTrackIds) add(FAVORITES_PLAYLIST_NAME)
+                localPlaylists.filter { inspectedTrack.id in it.trackIds }.forEach { add(it.name) }
+            }
+        }
+        TrackInfoDialog(
+            track = inspectedTrack,
+            addedAtMs = trackAddedAtMs[inspectedTrack.id],
+            dateMs = trackDateMs[inspectedTrack.id],
+            sourceLocation = trackSourceLocations[inspectedTrack.id],
+            playlistNames = memberPlaylists,
+            onDismiss = { trackForInfoDialog = null }
+        )
+    }
 }
 
 @Composable
@@ -16564,6 +17304,7 @@ fun PlaylistChip(
     name: String,
     selected: Boolean,
     hasEqProfile: Boolean = false,
+    isFavorites: Boolean = false,
     onClick: () -> Unit
 ) {
     Box(
@@ -16572,7 +17313,11 @@ fun PlaylistChip(
             .background(if (selected) Color(0xFF132838) else Color(0xFF1F1F29))
             .border(
                 width = 1.dp,
-                color = if (selected) Color(0xFF00FFCC).copy(alpha = 0.5f) else Color.Transparent,
+                color = when {
+                    selected && isFavorites -> Color(0xFFFFD54F).copy(alpha = 0.7f)
+                    selected -> Color(0xFF00FFCC).copy(alpha = 0.5f)
+                    else -> Color.Transparent
+                },
                 shape = RoundedCornerShape(16.dp)
             )
             .clickable { onClick() }
@@ -16583,6 +17328,14 @@ fun PlaylistChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            if (isFavorites) {
+                Icon(
+                    imageVector = Icons.Default.Star,
+                    contentDescription = null,
+                    tint = Color(0xFFFFD54F),
+                    modifier = Modifier.size(14.dp)
+                )
+            }
             if (hasEqProfile) {
                 Box(
                     modifier = Modifier
@@ -16593,7 +17346,11 @@ fun PlaylistChip(
             }
             Text(
                 text = name,
-                color = if (selected) Color(0xFF00FFCC) else Color.White,
+                color = when {
+                    selected && isFavorites -> Color(0xFFFFD54F)
+                    selected -> Color(0xFF00FFCC)
+                    else -> Color.White
+                },
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold
             )
@@ -16601,13 +17358,17 @@ fun PlaylistChip(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TrackRow(
     track: LocalTrack,
     index: Int,
     isPlaying: Boolean,
+    isFavorite: Boolean = false,
     playlists: List<LocalPlaylist>,
     onClick: () -> Unit,
+    onShowInfo: () -> Unit = {},
+    onToggleFavorite: () -> Unit = {},
     onAddToPlaylist: (String) -> Unit,
     onDelete: () -> Unit
 ) {
@@ -16618,8 +17379,11 @@ fun TrackRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(if (isPlaying) Color(0xFF0D1B2A) else Color(0xFF111115))
-            .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onShowInfo
+            )
+            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // Index / Playing indicator
@@ -16684,18 +17448,29 @@ fun TrackRow(
             fontFamily = FontFamily.Monospace
         )
 
-        Spacer(modifier = Modifier.width(8.dp))
+        // One-tap Favorite bookmark toggle
+        IconButton(
+            onClick = onToggleFavorite,
+            modifier = Modifier.testTag("favorite_track_${track.id}")
+        ) {
+            Icon(
+                imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                contentDescription = if (isFavorite) "Убрать из Избранного" else "В Избранное",
+                tint = if (isFavorite) Color(0xFFFFD54F) else Color(0xFF6B6D75),
+                modifier = Modifier.size(20.dp)
+            )
+        }
 
         // Quick Actions Dropdown menu trigger
         Box {
             IconButton(
-                onClick = { showMenu = true },
-                modifier = Modifier.size(36.dp)
+                onClick = { showMenu = true }
             ) {
                 Icon(
                     imageVector = Icons.Default.MoreVert,
                     contentDescription = "Song Actions",
-                    tint = Color(0xFF8F9194)
+                    tint = Color(0xFF8F9194),
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
@@ -16704,6 +17479,17 @@ fun TrackRow(
                 onDismissRequest = { showMenu = false },
                 modifier = Modifier.background(Color(0xFF1A1A24))
             ) {
+                DropdownMenuItem(
+                    text = { Text("Информация о треке", color = Color(0xFF00FFCC)) },
+                    onClick = {
+                        showMenu = false
+                        onShowInfo()
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.Info, contentDescription = null, tint = Color(0xFF00FFCC))
+                    },
+                    modifier = Modifier.testTag("track_menu_info_${track.id}")
+                )
                 DropdownMenuItem(
                     text = { Text("Delete Track", color = Color.Red) },
                     onClick = {
