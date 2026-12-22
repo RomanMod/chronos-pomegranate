@@ -14,8 +14,8 @@ android {
     applicationId = providers.gradleProperty("appIdOverride").orNull ?: "com.aistudio.chronos.vkmqpw"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = providers.gradleProperty("appVersionCodeOverride").orNull?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    versionName = providers.gradleProperty("appVersionNameOverride").orNull?.takeIf { it.isNotBlank() } ?: "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

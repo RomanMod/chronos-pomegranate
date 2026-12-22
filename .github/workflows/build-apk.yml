@@ -51,22 +51,35 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug -PappIdOverride=com.romanmod.chronos --stacktrace
+        run: |
+          VERSION_CODE="${{ github.run_number }}"
+          VERSION_NAME="1.0.${{ github.run_number }}"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          ./gradlew :app:assembleDebug \
+            -PappIdOverride=com.romanmod.chronos \
+            -PappVersionCodeOverride="$VERSION_CODE" \
+            -PappVersionNameOverride="$VERSION_NAME" \
+            --stacktrace
 
       - name: Prepare APK filename for release
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Chronos-debug.apk
+          APK_NAME="Chronos-v${VERSION_NAME}.apk"
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: "Chronos #${{ github.run_number }}"
+          name: "Chronos v${{ env.VERSION_NAME }}"
           body: |
-            Автоматическая сборка APK из коммита `${{ github.sha }}`.
-            Скачайте файл `Chronos-debug.apk` ниже и установите его на устройство.
+            Версия в приложении: `${{ env.VERSION_NAME }}` (код сборки: `${{ env.VERSION_CODE }}`)
+            Коммит: `${{ github.sha }}`
+            Скачайте файл `${{ env.APK_NAME }}` ниже и установите его на устройство.
           make_latest: "true"
-          files: Chronos-debug.apk
+          files: ${{ env.APK_NAME }}
           fail_on_unmatched_files: true
+
 
