@@ -2,7 +2,9 @@ package com.example
 
 import android.os.Bundle
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.res.Configuration
+import kotlinx.coroutines.withContext
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -383,6 +385,10 @@ class MainActivity : ComponentActivity() {
              }
          }
  
+         if (savedInstanceState == null) {
+             handleIncomingIntent(intent)
+         }
+
          setContent {
              MyApplicationTheme {
                  Scaffold(
@@ -401,6 +407,24 @@ class MainActivity : ComponentActivity() {
              }
          }
      }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (!ExternalMediaIntent.isPlayableExternalUri(uri)) return
+        viewModel.openExternalAudioOrPlaylist(this, uri, intent.type)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.saveMusicPlaybackState()
+    }
 
     override fun onDestroy() {
         super.onDestroy()
@@ -574,19 +598,23 @@ fun loadPlaylistsFromInternal(context: android.content.Context): List<LocalPlayl
 fun parseM3uPlaylist(context: android.content.Context, uri: android.net.Uri): List<Pair<String, String>> {
     val list = mutableListOf<Pair<String, String>>()
     try {
-        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
-            var lastTitle = "Stream Track"
-            reader.forEachLine { line ->
-                val trimmed = line.trim()
+        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+            var lastTitle: String? = null
+            reader.forEachLine { rawLine ->
+                val trimmed = rawLine.removePrefix("\uFEFF").trim()
                 if (trimmed.isEmpty()) return@forEachLine
                 if (trimmed.startsWith("#EXTINF:")) {
                     val commaIndex = trimmed.indexOf(",")
                     if (commaIndex != -1) {
-                        lastTitle = trimmed.substring(commaIndex + 1).trim()
+                        val candidate = trimmed.substring(commaIndex + 1).trim()
+                        if (candidate.isNotEmpty()) {
+                            lastTitle = ExternalMediaIntent.sanitizeStorageField(candidate)
+                        }
                     }
-                } else if (!trimmed.startsWith("#")) {
-                    list.add(Pair(lastTitle, trimmed))
-                    lastTitle = "Stream Track"
+                } else if (!trimmed.startsWith("#") && ExternalMediaIntent.isAllowedPlaylistEntry(trimmed)) {
+                    val title = lastTitle ?: ExternalMediaIntent.deriveTitleFromPath(trimmed)
+                    list.add(Pair(title, trimmed))
+                    lastTitle = null
                 }
             }
         }
@@ -631,7 +659,13 @@ fun parsePlsPlaylist(context: android.content.Context, uri: android.net.Uri): Li
         val sortedKeys = filesMap.keys.sorted()
         for (k in sortedKeys) {
             val url = filesMap[k] ?: continue
-            val title = titlesMap[k] ?: "Stream $k"
+            if (!ExternalMediaIntent.isAllowedPlaylistEntry(url)) continue
+            val rawTitle = titlesMap[k]
+            val title = if (!rawTitle.isNullOrBlank()) {
+                ExternalMediaIntent.sanitizeStorageField(rawTitle)
+            } else {
+                ExternalMediaIntent.deriveTitleFromPath(url, fallback = "Stream $k")
+            }
             list.add(Pair(title, url))
         }
     } catch (e: Exception) {
@@ -1043,11 +1077,125 @@ class ChronosViewModel : ViewModel() {
     private var equalizer: android.media.audiofx.Equalizer? = null
     private val bandLevelsMap = mutableMapOf<Short, Short>()
 
+    private val _playlistEqProfiles = MutableStateFlow<Map<String, PlaylistEqProfile>>(emptyMap())
+    val playlistEqProfiles: StateFlow<Map<String, PlaylistEqProfile>> = _playlistEqProfiles.asStateFlow()
+
+    private var musicStateAppContext: android.content.Context? = null
+    private var lastMusicStateSaveMs: Long = 0L
+
+    private fun buildCurrentEqProfile(): PlaylistEqProfile {
+        return PlaylistEqProfile(
+            enabled = _isEqualizerEnabled.value,
+            presetIndex = _currentPresetIndex.value,
+            bandLevels = bandLevelsMap.entries.associate { (k, v) -> k.toString() to v.toInt() },
+            advancedPreset = _selectedAdvancedPreset.value,
+            advancedPreampMb = _advancedEqPreampMb.value.toInt(),
+            advancedBandLevels = _advancedEqBands.value.map { it.levelMb.toInt() }
+        )
+    }
+
+    private fun persistCurrentPlaylistEqProfile() {
+        val key = normalizePlaylistEqKey(_activePlaylistName.value)
+        val profile = buildCurrentEqProfile()
+        val updated = _playlistEqProfiles.value.toMutableMap()
+        if (profile.hasCustomSettings()) {
+            updated[key] = profile
+        } else {
+            updated.remove(key)
+        }
+        _playlistEqProfiles.value = updated
+        saveMusicPlaybackState()
+    }
+
+    fun saveMusicPlaybackState() {
+        val ctx = musicStateAppContext ?: return
+        val currentTrack = _activeTracks.value.getOrNull(_currentTrackIndex.value)
+        val isLiveStream = currentTrack?.let {
+            it.path.startsWith("http://") || it.path.startsWith("https://")
+        } ?: false
+        val savedPos = if (currentTrack != null && !isLiveStream) {
+            _musicProgressMs.value.coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val state = MusicPlayerSavedState(
+            activePlaylistName = _activePlaylistName.value,
+            lastTrackId = currentTrack?.id,
+            lastPositionMs = savedPos,
+            eqProfiles = _playlistEqProfiles.value
+        )
+        saveMusicPlayerState(ctx, state)
+    }
+
+    private fun applyEqProfileForPlaylist(playlistName: String) {
+        val key = normalizePlaylistEqKey(playlistName)
+        val profile = _playlistEqProfiles.value[key] ?: PlaylistEqProfile()
+
+        _isEqualizerEnabled.value = profile.enabled
+        _currentPresetIndex.value = profile.presetIndex
+
+        bandLevelsMap.clear()
+        profile.bandLevels.forEach { (idStr, levelInt) ->
+            val id = idStr.toShortOrNull()
+            if (id != null) {
+                bandLevelsMap[id] = levelInt.toShort()
+            }
+        }
+
+        _selectedAdvancedPreset.value = profile.advancedPreset
+        _advancedEqPreampMb.value = profile.advancedPreampMb.coerceIn(-600, 600).toShort()
+        _advancedEqBands.value = fullSpectrumDefs.mapIndexed { idx, (freq, label, cat) ->
+            val savedLevel = profile.advancedBandLevels.getOrNull(idx)?.coerceIn(-1500, 1500)?.toShort() ?: 0.toShort()
+            AdvancedEqBand(index = idx, freqHz = freq, label = label, levelMb = savedLevel, category = cat)
+        }
+
+        val eq = equalizer
+        if (eq != null) {
+            try {
+                eq.enabled = profile.enabled
+                val range = eq.bandLevelRange
+                val minL = range[0]
+                val maxL = range[1]
+                if (profile.presetIndex >= 0 && profile.presetIndex < eq.numberOfPresets) {
+                    eq.usePreset(profile.presetIndex.toShort())
+                    _equalizerBands.value = _equalizerBands.value.map { band ->
+                        val newLevel = eq.getBandLevel(band.bandId)
+                        bandLevelsMap[band.bandId] = newLevel
+                        band.copy(currentLevel = newLevel)
+                    }
+                } else if (profile.bandLevels.isNotEmpty()) {
+                    _equalizerBands.value = _equalizerBands.value.map { band ->
+                        val target = (bandLevelsMap[band.bandId] ?: 0.toShort()).coerceIn(minL, maxL)
+                        eq.setBandLevel(band.bandId, target)
+                        bandLevelsMap[band.bandId] = target
+                        band.copy(currentLevel = target)
+                    }
+                } else if (profile.hasAdvancedAdjustments()) {
+                    applyAdvancedEqToHardwareInternal(eq, forceEnable = profile.enabled)
+                } else {
+                    _equalizerBands.value = _equalizerBands.value.map { band ->
+                        val zero: Short = 0
+                        eq.setBandLevel(band.bandId, zero)
+                        bandLevelsMap[band.bandId] = zero
+                        band.copy(currentLevel = zero)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        } else {
+            _equalizerBands.value = _equalizerBands.value.map { band ->
+                val target = bandLevelsMap[band.bandId] ?: 0.toShort()
+                band.copy(currentLevel = target)
+            }
+        }
+    }
+
     fun setEqualizerEnabled(enabled: Boolean) {
         _isEqualizerEnabled.value = enabled
         try {
             equalizer?.enabled = enabled
         } catch (e: Exception) {}
+        persistCurrentPlaylistEqProfile()
     }
 
     fun setBandLevel(bandId: Short, level: Short) {
@@ -1059,6 +1207,7 @@ class ChronosViewModel : ViewModel() {
         try {
             equalizer?.setBandLevel(bandId, level)
         } catch (e: Exception) {}
+        persistCurrentPlaylistEqProfile()
     }
 
     fun stepBandLevel(bandId: Short, deltaMilliBels: Short) {
@@ -1077,6 +1226,10 @@ class ChronosViewModel : ViewModel() {
             } catch (e: Exception) {}
             band.copy(currentLevel = zeroLevel)
         }
+        _selectedAdvancedPreset.value = "Flat"
+        _advancedEqPreampMb.value = 0
+        _advancedEqBands.value = _advancedEqBands.value.map { it.copy(levelMb = 0) }
+        persistCurrentPlaylistEqProfile()
     }
 
     fun selectPreset(presetIndex: Int) {
@@ -1093,6 +1246,7 @@ class ChronosViewModel : ViewModel() {
                 }
             }
         } catch (e: Exception) {}
+        persistCurrentPlaylistEqProfile()
     }
 
     fun setupEqualizer(audioSessionId: Int) {
@@ -1120,7 +1274,7 @@ class ChronosViewModel : ViewModel() {
             for (i in 0 until bandsCount) {
                 val bandId = i.toShort()
                 val centerFreqHz = eq.getCenterFreq(bandId) / 1000
-                val level = bandLevelsMap[bandId] ?: eq.getBandLevel(bandId)
+                val level = (bandLevelsMap[bandId] ?: eq.getBandLevel(bandId)).coerceIn(minL, maxL)
                 bandLevelsMap[bandId] = level
                 eq.setBandLevel(bandId, level)
 
@@ -1135,6 +1289,7 @@ class ChronosViewModel : ViewModel() {
             _equalizerBands.value = bandsList
 
             val currentPreset = _currentPresetIndex.value
+            val activeProfile = _playlistEqProfiles.value[normalizePlaylistEqKey(_activePlaylistName.value)]
             if (currentPreset >= 0 && currentPreset < presets.size) {
                 eq.usePreset(currentPreset.toShort())
                 val updatedBandsList = bandsList.map { band ->
@@ -1143,6 +1298,8 @@ class ChronosViewModel : ViewModel() {
                     band.copy(currentLevel = newLevel)
                 }
                 _equalizerBands.value = updatedBandsList
+            } else if (activeProfile != null && activeProfile.bandLevels.isEmpty() && activeProfile.hasAdvancedAdjustments()) {
+                applyAdvancedEqToHardwareInternal(eq, forceEnable = activeProfile.enabled)
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -1479,11 +1636,14 @@ class ChronosViewModel : ViewModel() {
 
     fun setAdvancedBandLevel(index: Int, levelMb: Short) {
         val clamped = levelMb.toInt().coerceIn(-1500, 1500).toShort()
+        _isEqualizerEnabled.value = true
         _selectedAdvancedPreset.value = null
+        _currentPresetIndex.value = -1
         _advancedEqBands.value = _advancedEqBands.value.map { band ->
             if (band.index == index) band.copy(levelMb = clamped) else band
         }
         applyAdvancedEqToHardware()
+        persistCurrentPlaylistEqProfile()
     }
 
     fun stepAdvancedBandLevel(index: Int, deltaMb: Short) {
@@ -1493,18 +1653,25 @@ class ChronosViewModel : ViewModel() {
 
     fun resetAdvancedBands() {
         _selectedAdvancedPreset.value = "Flat"
+        _currentPresetIndex.value = -1
         _advancedEqBands.value = _advancedEqBands.value.map { it.copy(levelMb = 0) }
         _advancedEqPreampMb.value = 0
         applyAdvancedEqToHardware()
+        persistCurrentPlaylistEqProfile()
     }
 
     fun setAdvancedEqPreamp(mb: Short) {
+        _isEqualizerEnabled.value = true
         _advancedEqPreampMb.value = mb.toInt().coerceIn(-600, 600).toShort()
+        _currentPresetIndex.value = -1
         applyAdvancedEqToHardware()
+        persistCurrentPlaylistEqProfile()
     }
 
     fun applyAdvancedPreset(presetName: String) {
+        _isEqualizerEnabled.value = presetName != "Flat" || _isEqualizerEnabled.value
         _selectedAdvancedPreset.value = presetName
+        _currentPresetIndex.value = -1
         val bands = _advancedEqBands.value
         val newLevels = when (presetName) {
             "Flat" -> bands.map { 0.toShort() }
@@ -1583,11 +1750,19 @@ class ChronosViewModel : ViewModel() {
             band.copy(levelMb = newLevels.getOrElse(idx) { 0.toShort() })
         }
         applyAdvancedEqToHardware()
+        persistCurrentPlaylistEqProfile()
     }
 
     private fun applyAdvancedEqToHardware() {
         val eq = equalizer ?: return
-        if (!_isEqualizerEnabled.value) {
+        applyAdvancedEqToHardwareInternal(eq, forceEnable = true)
+    }
+
+    private fun applyAdvancedEqToHardwareInternal(
+        eq: android.media.audiofx.Equalizer,
+        forceEnable: Boolean
+    ) {
+        if (forceEnable && !_isEqualizerEnabled.value) {
             _isEqualizerEnabled.value = true
             try { eq.enabled = true } catch (e: Exception) {}
         }
@@ -2940,9 +3115,53 @@ class ChronosViewModel : ViewModel() {
     fun initMusicPlayer(context: android.content.Context) {
         if (isMusicPlayerInitialized) return
         isMusicPlayerInitialized = true
-        _localTracks.value = loadTracksFromInternal(context)
-        _localPlaylists.value = loadPlaylistsFromInternal(context)
-        _activeTracks.value = _localTracks.value
+        musicStateAppContext = context.applicationContext
+
+        val tracks = loadTracksFromInternal(context)
+        val playlists = loadPlaylistsFromInternal(context)
+        _localTracks.value = tracks
+        _localPlaylists.value = playlists
+
+        val savedState = loadMusicPlayerState(context)
+        _playlistEqProfiles.value = savedState.eqProfiles
+
+        val restoredPlaylist = resolveRestoredPlaylistName(savedState.activePlaylistName, playlists)
+        _activePlaylistName.value = restoredPlaylist
+        val activeList = if (restoredPlaylist == "All Songs") {
+            tracks
+        } else {
+            val playlist = playlists.find { it.name == restoredPlaylist }
+            if (playlist != null) tracks.filter { it.id in playlist.trackIds } else emptyList()
+        }
+        _activeTracks.value = activeList
+
+        val restoredTrackIndex = if (savedState.lastTrackId != null) {
+            activeList.indexOfFirst { it.id == savedState.lastTrackId }
+        } else {
+            -1
+        }
+        _currentTrackIndex.value = restoredTrackIndex
+        if (restoredTrackIndex != -1) {
+            val restoredTrack = activeList[restoredTrackIndex]
+            val isStream = restoredTrack.path.startsWith("http://") || restoredTrack.path.startsWith("https://")
+            if (!isStream) {
+                val dur = restoredTrack.durationMs.coerceAtLeast(0L)
+                _musicDurationMs.value = dur
+                _musicProgressMs.value = if (dur > 0L) {
+                    savedState.lastPositionMs.coerceIn(0L, dur)
+                } else {
+                    savedState.lastPositionMs.coerceAtLeast(0L)
+                }
+            } else {
+                _musicDurationMs.value = 0L
+                _musicProgressMs.value = 0L
+            }
+        } else {
+            _musicDurationMs.value = 0L
+            _musicProgressMs.value = 0L
+        }
+
+        applyEqProfileForPlaylist(restoredPlaylist)
     }
 
     fun importMusicTracks(context: android.content.Context, uris: List<android.net.Uri>) {
@@ -3007,7 +3226,12 @@ class ChronosViewModel : ViewModel() {
         }
     }
 
-    fun playTrack(context: android.content.Context, index: Int, fromMeditation: Boolean = false) {
+    fun playTrack(
+        context: android.content.Context,
+        index: Int,
+        fromMeditation: Boolean = false,
+        startPositionMs: Long = 0L
+    ) {
         val tracks = _activeTracks.value
         if (index < 0 || index >= tracks.size) return
         
@@ -3018,6 +3242,10 @@ class ChronosViewModel : ViewModel() {
 
         _currentTrackIndex.value = index
         _isPlayingMusic.value = true
+        if (startPositionMs <= 0L) {
+            _musicProgressMs.value = 0L
+        }
+        saveMusicPlaybackState()
         
         musicProgressJob?.cancel()
         
@@ -3030,8 +3258,13 @@ class ChronosViewModel : ViewModel() {
         try {
             val track = tracks[index]
             val isStream = track.path.startsWith("http://") || track.path.startsWith("https://")
+            val isUri = track.path.startsWith("content://") || track.path.startsWith("file://")
             musicPlayer = android.media.MediaPlayer().apply {
-                setDataSource(track.path)
+                if (isUri) {
+                    setDataSource(context, android.net.Uri.parse(track.path))
+                } else {
+                    setDataSource(track.path)
+                }
                 if (isStream) {
                     val marginSec = _streamBufferMarginSec.value
                     if (marginSec > 0) {
@@ -3077,8 +3310,20 @@ class ChronosViewModel : ViewModel() {
                             playbackParams = playbackParams.setSpeed(_syncPlaybackSpeed.value)
                         } catch (e: Exception) {}
                     }
+                    val trackDuration = try { duration.toLong() } catch (e: Exception) { 0L }
+                    _musicDurationMs.value = trackDuration
+                    if (startPositionMs > 0L) {
+                        val clampedStart = if (trackDuration > 0L) {
+                            startPositionMs.coerceIn(0L, (trackDuration - 500L).coerceAtLeast(0L))
+                        } else {
+                            startPositionMs
+                        }
+                        try {
+                            seekTo(clampedStart.toInt())
+                            _musicProgressMs.value = clampedStart
+                        } catch (_: Exception) {}
+                    }
                     start()
-                    _musicDurationMs.value = try { duration.toLong() } catch (e: Exception) { 0L }
                     setupEqualizer(audioSessionId)
                     startProgressUpdate()
                 }
@@ -3116,6 +3361,11 @@ class ChronosViewModel : ViewModel() {
                     musicPlayer?.let {
                         if (it.isPlaying) {
                             _musicProgressMs.value = it.currentPosition.toLong()
+                            val now = System.currentTimeMillis()
+                            if (now - lastMusicStateSaveMs >= 3000L) {
+                                lastMusicStateSaveMs = now
+                                saveMusicPlaybackState()
+                            }
                         }
                     }
                 } catch (e: Exception) {}
@@ -3130,6 +3380,7 @@ class ChronosViewModel : ViewModel() {
         } catch (e: Exception) {}
         _isPlayingMusic.value = false
         musicProgressJob?.cancel()
+        saveMusicPlaybackState()
     }
 
     fun resumeMusic(context: android.content.Context, fromMeditation: Boolean = false) {
@@ -3149,13 +3400,29 @@ class ChronosViewModel : ViewModel() {
             playTrack(context, 0, fromMeditation = fromMeditation)
             return
         }
+
+        val currentPlayer = musicPlayer
+        if (currentPlayer == null) {
+            playTrack(
+                context,
+                _currentTrackIndex.value,
+                fromMeditation = fromMeditation,
+                startPositionMs = _musicProgressMs.value
+            )
+            return
+        }
         
         try {
-            musicPlayer?.start()
+            currentPlayer.start()
             _isPlayingMusic.value = true
             startProgressUpdate()
         } catch (e: Exception) {
-            playTrack(context, _currentTrackIndex.value, fromMeditation = fromMeditation)
+            playTrack(
+                context,
+                _currentTrackIndex.value,
+                fromMeditation = fromMeditation,
+                startPositionMs = _musicProgressMs.value
+            )
         }
     }
 
@@ -3167,6 +3434,7 @@ class ChronosViewModel : ViewModel() {
         try {
             musicPlayer?.seekTo(positionMs.toInt())
             _musicProgressMs.value = positionMs
+            saveMusicPlaybackState()
         } catch (e: Exception) {}
     }
 
@@ -3218,6 +3486,7 @@ class ChronosViewModel : ViewModel() {
     }
 
     fun selectPlaylist(playlistName: String) {
+        val playlistChanged = _activePlaylistName.value != playlistName
         _activePlaylistName.value = playlistName
         if (playlistName == "All Songs") {
             _activeTracks.value = _localTracks.value
@@ -3229,10 +3498,14 @@ class ChronosViewModel : ViewModel() {
                 _activeTracks.value = emptyList()
             }
         }
+        if (playlistChanged) {
+            applyEqProfileForPlaylist(playlistName)
+        }
         _currentTrackIndex.value = -1
         _musicProgressMs.value = 0L
         _musicDurationMs.value = 0L
         pauseMusic()
+        saveMusicPlaybackState()
     }
 
     fun createPlaylist(context: android.content.Context, name: String) {
@@ -3298,17 +3571,31 @@ class ChronosViewModel : ViewModel() {
         selectPlaylist(_activePlaylistName.value)
     }
 
-    fun importM3uOrPlsPlaylist(context: android.content.Context, uri: android.net.Uri, filename: String) {
-        val extension = filename.substringAfterLast(".").lowercase()
+    fun importM3uOrPlsPlaylist(
+        context: android.content.Context,
+        uri: android.net.Uri,
+        filename: String,
+        autoPlay: Boolean = false
+    ): Boolean {
+        val extension = filename.substringAfterLast(".", missingDelimiterValue = "").lowercase()
         val parsed = if (extension == "pls") {
             parsePlsPlaylist(context, uri)
         } else {
             parseM3uPlaylist(context, uri)
         }
+        return applyImportedPlaylist(context, parsed, filename, autoPlay)
+    }
 
-        if (parsed.isEmpty()) return
+    private fun applyImportedPlaylist(
+        context: android.content.Context,
+        parsed: List<Pair<String, String>>,
+        filename: String,
+        autoPlay: Boolean
+    ): Boolean {
+        if (parsed.isEmpty()) return false
 
-        val playlistName = filename.substringBeforeLast(".")
+        val rawPlaylistName = filename.substringBeforeLast(".", missingDelimiterValue = filename)
+        val playlistName = ExternalMediaIntent.sanitizeStorageField(rawPlaylistName.ifBlank { "Playlist" })
         val currentPlaylists = _localPlaylists.value.toMutableList()
         val existingIndex = currentPlaylists.indexOfFirst { it.name.equals(playlistName, ignoreCase = true) }
 
@@ -3322,10 +3609,10 @@ class ChronosViewModel : ViewModel() {
             } else {
                 val newId = java.util.UUID.randomUUID().toString()
                 val isNetworkStream = url.startsWith("http://") || url.startsWith("https://")
-                val ext = url.substringAfterLast(".").uppercase().take(4)
+                val ext = url.substringBefore('?').substringAfterLast(".", missingDelimiterValue = "").uppercase().take(4)
                 val newTrack = LocalTrack(
                     id = newId,
-                    title = title,
+                    title = ExternalMediaIntent.sanitizeStorageField(title),
                     artist = if (isNetworkStream) "Radio Stream" else "Imported Stream",
                     path = url,
                     durationMs = 0L,
@@ -3349,23 +3636,180 @@ class ChronosViewModel : ViewModel() {
         savePlaylistsToInternal(context, currentPlaylists)
 
         selectPlaylist(playlistName)
+        if (autoPlay && _activeTracks.value.isNotEmpty()) {
+            playTrack(context, 0)
+        }
+        return true
+    }
+
+    fun openExternalAudioOrPlaylist(
+        context: android.content.Context,
+        uri: android.net.Uri,
+        mimeType: String?
+    ) {
+        val appContext = context.applicationContext
+        initMusicPlayer(appContext)
+        closeBellyBreathing()
+        setCurrentTab(ChronosTab.MUSIC_PLAYER)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val filename = ExternalMediaIntent.resolveDisplayFilename(appContext, uri, mimeType)
+            val isPlaylist = ExternalMediaIntent.isPlaylistFile(filename, mimeType)
+
+            if (isPlaylist) {
+                val ext = filename.substringAfterLast(".", missingDelimiterValue = "").lowercase()
+                val parsed = if (ext == "pls" || (mimeType?.lowercase()?.contains("pls") == true)) {
+                    parsePlsPlaylist(appContext, uri)
+                } else {
+                    parseM3uPlaylist(appContext, uri)
+                }
+
+                withContext(Dispatchers.Main) {
+                    if (parsed.isEmpty()) {
+                        android.widget.Toast.makeText(
+                            appContext,
+                            "Не удалось прочитать плейлист или он пуст",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        val effectiveName = if (ext == "pls" || ext == "m3u" || ext == "m3u8") {
+                            filename
+                        } else if (mimeType?.lowercase()?.contains("pls") == true) {
+                            "$filename.pls"
+                        } else {
+                            "$filename.m3u"
+                        }
+                        applyImportedPlaylist(appContext, parsed, effectiveName, autoPlay = true)
+                    }
+                }
+                return@launch
+            }
+
+            // Single audio file opened via "Open with Chronos"
+            try {
+                val musicDir = java.io.File(appContext.filesDir, "music")
+                if (!musicDir.exists()) {
+                    musicDir.mkdirs()
+                }
+                val cleanName = filename.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                val destFile = java.io.File(musicDir, "${System.currentTimeMillis()}_$cleanName")
+
+                var copied = false
+                if (uri.scheme == "http" || uri.scheme == "https") {
+                    copied = false
+                } else {
+                    appContext.contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                        copied = destFile.exists() && destFile.length() > 0L
+                    }
+                }
+
+                if (!copied && uri.scheme != "http" && uri.scheme != "https") {
+                    ExternalMediaIntent.deleteFileSafely(destFile.absolutePath)
+                }
+
+                val targetPath = when {
+                    copied -> destFile.absolutePath
+                    ExternalMediaIntent.isPlayableExternalUri(uri) -> uri.toString()
+                    else -> {
+                        withContext(Dispatchers.Main) {
+                            android.widget.Toast.makeText(
+                                appContext,
+                                "Не удалось открыть аудиофайл",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return@launch
+                    }
+                }
+
+                var duration = 0L
+                var metaTitle: String? = null
+                var metaArtist: String? = null
+                if (copied) {
+                    try {
+                        val retriever = android.media.MediaMetadataRetriever()
+                        retriever.setDataSource(destFile.absolutePath)
+                        duration = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        metaTitle = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
+                        metaArtist = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                        retriever.release()
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val resolvedTitle = ExternalMediaIntent.sanitizeStorageField(
+                    metaTitle?.takeIf { it.isNotBlank() }
+                        ?: filename.substringBeforeLast(".", missingDelimiterValue = filename)
+                )
+                val resolvedArtist = ExternalMediaIntent.sanitizeStorageField(
+                    metaArtist?.takeIf { it.isNotBlank() }
+                        ?: if (uri.scheme == "http" || uri.scheme == "https") "Radio Stream" else "Local Artist"
+                )
+                val ext = filename.substringAfterLast(".", missingDelimiterValue = "MP3").uppercase().take(4)
+
+                withContext(Dispatchers.Main) {
+                    val existingTracks = _localTracks.value.toMutableList()
+                    val duplicateIdx = if (copied) {
+                        val fileLen = destFile.length()
+                        existingTracks.indexOfFirst { track ->
+                            val existingFile = java.io.File(track.path)
+                            existingFile.exists() &&
+                                existingFile.length() == fileLen &&
+                                track.title.equals(resolvedTitle, ignoreCase = true)
+                        }
+                    } else {
+                        existingTracks.indexOfFirst { it.path == targetPath }
+                    }
+
+                    val targetIndex = if (duplicateIdx != -1) {
+                        if (copied) {
+                            ExternalMediaIntent.deleteFileSafely(destFile.absolutePath)
+                        }
+                        duplicateIdx
+                    } else {
+                        val newTrack = LocalTrack(
+                            id = java.util.UUID.randomUUID().toString(),
+                            title = resolvedTitle,
+                            artist = resolvedArtist,
+                            path = targetPath,
+                            durationMs = duration,
+                            format = if (ext.length in 2..4) ext else "AUDIO"
+                        )
+                        existingTracks.add(newTrack)
+                        _localTracks.value = existingTracks
+                        saveTracksToInternal(appContext, existingTracks)
+                        existingTracks.lastIndex
+                    }
+
+                    if (_activePlaylistName.value != "All Songs") {
+                        _activePlaylistName.value = "All Songs"
+                        applyEqProfileForPlaylist("All Songs")
+                    }
+                    _activeTracks.value = existingTracks
+                    playTrack(appContext, targetIndex)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(
+                        appContext,
+                        "Ошибка открытия аудио: ${e.localizedMessage ?: "недоступный файл"}",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
     }
 
     private fun getFilenameFromUri(context: android.content.Context, uri: android.net.Uri): String {
-        var name = "unknown_song.mp3"
-        try {
-            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (nameIndex != -1 && cursor.moveToFirst()) {
-                    val found = cursor.getString(nameIndex)
-                    if (!found.isNullOrEmpty()) name = found
-                }
-            }
-        } catch (e: Exception) {}
-        return name
+        return ExternalMediaIntent.resolveDisplayFilename(context, uri, null)
     }
 
     override fun onCleared() {
+        saveMusicPlaybackState()
         super.onCleared()
         stopwatchJob?.cancel()
         timerJob?.cancel()
@@ -4382,7 +4826,7 @@ fun ChronosApp(
 
     // Synchronize currentTab state with pager state when swiping, and vice versa
     LaunchedEffect(pagerState.currentPage) {
-        if (currentTab != ChronosTab.MEDITATION) {
+        if (currentTab != ChronosTab.MEDITATION && currentTab != ChronosTab.MUSIC_PLAYER) {
             val targetTab = if (pagerState.currentPage == 0) ChronosTab.STOPWATCH else ChronosTab.TIMER
             if (currentTab != targetTab) {
                 viewModel.setCurrentTab(targetTab)
@@ -4391,7 +4835,7 @@ fun ChronosApp(
     }
 
     LaunchedEffect(currentTab) {
-        if (currentTab != ChronosTab.MEDITATION) {
+        if (currentTab != ChronosTab.MEDITATION && currentTab != ChronosTab.MUSIC_PLAYER) {
             val targetPage = if (currentTab == ChronosTab.STOPWATCH) 0 else 1
             if (pagerState.currentPage != targetPage) {
                 pagerState.animateScrollToPage(targetPage)
@@ -15374,6 +15818,20 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(horizontal = 16.dp)
                 ) {
+                    Surface(
+                        color = Color(0xFF132838),
+                        shape = RoundedCornerShape(12.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00FFCC).copy(alpha = 0.35f)),
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    ) {
+                        Text(
+                            text = "Плейлист: $activePlaylistName",
+                            color = Color(0xFF00FFCC),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                     Text(
                         text = currentTrack?.title ?: "No Song Selected",
                         color = Color.White,
@@ -15647,6 +16105,7 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                     bands = equalizerBands,
                     presets = equalizerPresets,
                     currentPresetIndex = currentPresetIndex,
+                    activePlaylistName = activePlaylistName,
                     onEnabledChange = { viewModel.setEqualizerEnabled(it) },
                     onBandLevelChange = { bandId, level -> viewModel.setBandLevel(bandId, level) },
                     onStepBandLevel = { bandId, delta -> viewModel.stepBandLevel(bandId, delta) },
@@ -15919,6 +16378,7 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                     modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
                 )
 
+                val playlistEqProfiles by viewModel.playlistEqProfiles.collectAsStateWithLifecycle()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -15931,6 +16391,7 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                     PlaylistChip(
                         name = "All Songs",
                         selected = activePlaylistName == "All Songs",
+                        hasEqProfile = playlistEqProfiles[normalizePlaylistEqKey("All Songs")]?.hasCustomSettings() == true,
                         onClick = { viewModel.selectPlaylist("All Songs") }
                     )
 
@@ -15939,6 +16400,7 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
                         PlaylistChip(
                             name = playlist.name,
                             selected = activePlaylistName == playlist.name,
+                            hasEqProfile = playlistEqProfiles[normalizePlaylistEqKey(playlist.name)]?.hasCustomSettings() == true,
                             onClick = { viewModel.selectPlaylist(playlist.name) }
                         )
                     }
@@ -16101,6 +16563,7 @@ fun TabButton(
 fun PlaylistChip(
     name: String,
     selected: Boolean,
+    hasEqProfile: Boolean = false,
     onClick: () -> Unit
 ) {
     Box(
@@ -16116,12 +16579,25 @@ fun PlaylistChip(
             .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = name,
-            color = if (selected) Color(0xFF00FFCC) else Color.White,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (hasEqProfile) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF00FFCC))
+                )
+            }
+            Text(
+                text = name,
+                color = if (selected) Color(0xFF00FFCC) else Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
     }
 }
 
@@ -16285,6 +16761,7 @@ fun EqualizerPanel(
     bands: List<EqualizerBand>,
     presets: List<String>,
     currentPresetIndex: Int,
+    activePlaylistName: String = "All Songs",
     onEnabledChange: (Boolean) -> Unit,
     onBandLevelChange: (Short, Short) -> Unit,
     onStepBandLevel: (Short, Short) -> Unit,
@@ -16347,8 +16824,8 @@ fun EqualizerPanel(
                             )
                         )
                         Text(
-                            text = if (isEnabled) "Поканальная регулировка частот" else "Эквалайзер отключен",
-                            style = TextStyle(fontSize = 9.sp, color = Color(0xFF8F9194))
+                            text = if (isEnabled) "Профиль плейлиста: «$activePlaylistName»" else "Отключен • «$activePlaylistName»",
+                            style = TextStyle(fontSize = 9.sp, color = if (isEnabled) Color(0xFF00FFCC) else Color(0xFF8F9194))
                         )
                     }
                 }
@@ -16975,8 +17452,9 @@ fun AdvancedEqualizerDialog(
                                     letterSpacing = 0.5.sp
                                 )
                             )
+                            val activePlaylistForAdvEq by viewModel.activePlaylistName.collectAsStateWithLifecycle()
                             Text(
-                                text = "36 полос • Полноценный спектр от 1 Гц до 20 кГц • Hi-Fi DSP",
+                                text = "36 полос • Профиль: «$activePlaylistForAdvEq»",
                                 style = TextStyle(fontSize = 10.sp, color = Color(0xFF00FFCC))
                             )
                         }

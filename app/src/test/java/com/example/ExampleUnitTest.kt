@@ -1759,6 +1759,82 @@ class ExampleUnitTest {
     assertEquals(25, nextDay.bestHoldSec)
     assertEquals("2026-12-10", nextDay.todayDateIso)
   }
+
+  @Test
+  fun externalMediaIntent_detectsPlaylistsAndValidatesSchemesSafely() {
+    assertTrue(ExternalMediaIntent.isPlaylistFile("ambient.m3u", null))
+    assertTrue(ExternalMediaIntent.isPlaylistFile("radio.M3U8", "application/octet-stream"))
+    assertTrue(ExternalMediaIntent.isPlaylistFile("mix.pls", "text/plain"))
+    assertTrue(ExternalMediaIntent.isPlaylistFile("playlist_without_ext", "audio/x-mpegurl"))
+    assertTrue(ExternalMediaIntent.isPlaylistFile("playlist_without_ext", "audio/x-scpls"))
+    assertFalse(ExternalMediaIntent.isPlaylistFile("song.mp3", "audio/mpeg"))
+    assertFalse(ExternalMediaIntent.isPlaylistFile("notes.txt", "text/plain"))
+
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("https://stream.example.com/live.mp3"))
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("http://radio.example.com:8000/stream"))
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("content://media/external/audio/media/42"))
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("file:///storage/emulated/0/Music/track.mp3"))
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("/storage/emulated/0/Music/track.mp3"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("javascript:alert(1)"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("data:text/plain;base64,SGVsbG8="))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("   "))
+
+    assertEquals("Track 1 Live", ExternalMediaIntent.sanitizeStorageField("Track|1\nLive\r"))
+    assertEquals("Unknown", ExternalMediaIntent.sanitizeStorageField("|| \n"))
+  }
+
+  @Test
+  fun musicPlayerState_roundTripsLastPlaybackAndPerPlaylistEqProfiles() {
+    val audiobookEq = PlaylistEqProfile(
+      enabled = true,
+      presetIndex = -1,
+      bandLevels = mapOf("0" to -300, "2" to 450),
+      advancedPreset = "Vocal Boost",
+      advancedPreampMb = 100,
+      advancedBandLevels = listOf(-400, 0, 500)
+    )
+    val radioEq = PlaylistEqProfile(
+      enabled = true,
+      presetIndex = 2,
+      bandLevels = mapOf("0" to 200, "4" to 300),
+      advancedPreset = "Bass & Air"
+    )
+    val state = MusicPlayerSavedState(
+      activePlaylistName = "Аудиокнига",
+      lastTrackId = "track-42",
+      lastPositionMs = 185_500L,
+      eqProfiles = mapOf(
+        normalizePlaylistEqKey("Аудиокнига") to audiobookEq,
+        normalizePlaylistEqKey("Радио онлайн") to radioEq
+      )
+    )
+
+    val json = serializeMusicPlayerState(state)
+    val restored = deserializeMusicPlayerState(json)
+
+    assertEquals("Аудиокнига", restored.activePlaylistName)
+    assertEquals("track-42", restored.lastTrackId)
+    assertEquals(185_500L, restored.lastPositionMs)
+    assertEquals(audiobookEq, restored.eqProfiles["аудиокнига"])
+    assertEquals(radioEq, restored.eqProfiles["радио онлайн"])
+    assertTrue(audiobookEq.hasCustomSettings())
+    assertTrue(audiobookEq.hasAdvancedAdjustments())
+    assertFalse(PlaylistEqProfile().hasCustomSettings())
+    assertFalse(PlaylistEqProfile().hasAdvancedAdjustments())
+
+    // Corrupt JSON falls back safely to defaults
+    val fallback = deserializeMusicPlayerState("{not valid json")
+    assertEquals("All Songs", fallback.activePlaylistName)
+    assertNull(fallback.lastTrackId)
+    assertEquals(0L, fallback.lastPositionMs)
+    assertTrue(fallback.eqProfiles.isEmpty())
+
+    // Playlist restore handles deleted playlist gracefully
+    val playlists = listOf(LocalPlaylist("Радио онлайн", listOf("1")))
+    assertEquals("Радио онлайн", resolveRestoredPlaylistName("радио онлайн", playlists))
+    assertEquals("All Songs", resolveRestoredPlaylistName("Удалённый", playlists))
+    assertEquals("All Songs", resolveRestoredPlaylistName("All Songs", playlists))
+  }
 }
 
 

@@ -4,9 +4,12 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
-    name: Assemble Debug APK
+    name: Build and Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -50,9 +53,20 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug -PappIdOverride=com.romanmod.chronos --stacktrace
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Prepare APK filename for release
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Chronos-debug.apk
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
         with:
-          name: Chronos-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: "Chronos #${{ github.run_number }}"
+          body: |
+            Автоматическая сборка APK из коммита `${{ github.sha }}`.
+            Скачайте файл `Chronos-debug.apk` ниже и установите его на устройство.
+          make_latest: "true"
+          files: Chronos-debug.apk
+          fail_on_unmatched_files: true
+
