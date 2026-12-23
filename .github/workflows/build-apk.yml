@@ -5,11 +5,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
-    name: Build Debug APK
+    name: Build and Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -62,18 +62,26 @@ jobs:
             -PappVersionNameOverride="$VERSION_NAME" \
             --stacktrace
 
-      - name: Prepare APK filename
+      - name: Prepare APK filename for release
         run: |
           APK_NAME="Chronos-v${VERSION_NAME}.apk"
           echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
           cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
         with:
-          name: Chronos-v${{ env.VERSION_NAME }}
-          path: ${{ env.APK_NAME }}
-          if-no-files-found: error
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: "Chronos v${{ env.VERSION_NAME }}"
+          body: |
+            Версия в приложении: `${{ env.VERSION_NAME }}` (код сборки: `${{ env.VERSION_CODE }}`)
+            Коммит: `${{ github.sha }}`
+            Скачайте файл `${{ env.APK_NAME }}` ниже и установите его на устройство.
+          make_latest: "true"
+          files: ${{ env.APK_NAME }}
+          fail_on_unmatched_files: true
+
 
 
 
