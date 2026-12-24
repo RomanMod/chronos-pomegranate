@@ -21,6 +21,9 @@ class ChronosService : Service() {
         const val NOTIFICATION_ID = 9001
         const val ACTION_STOP_SERVICE = "com.example.ACTION_STOP_SERVICE"
 
+        @Volatile
+        private var isForegroundActive: Boolean = false
+
         fun start(context: Context) {
             val intent = Intent(context, ChronosService::class.java)
             try {
@@ -35,6 +38,33 @@ class ChronosService : Service() {
         }
 
         fun updateNotification(context: Context, title: String, message: String) {
+            if (isForegroundActive) {
+                try {
+                    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    val launchIntent = Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    }
+                    val pendingIntent = PendingIntent.getActivity(
+                        context,
+                        0,
+                        launchIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                        .setContentTitle(title)
+                        .setContentText(message)
+                        .setSmallIcon(android.R.drawable.ic_media_play)
+                        .setOngoing(true)
+                        .setContentIntent(pendingIntent)
+                        .setPriority(NotificationCompat.PRIORITY_LOW)
+                        .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                        .build()
+                    manager?.notify(NOTIFICATION_ID, notification)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+                return
+            }
             val intent = Intent(context, ChronosService::class.java).apply {
                 putExtra("title", title)
                 putExtra("message", message)
@@ -63,13 +93,17 @@ class ChronosService : Service() {
         val notification = buildNotification("Медитация и таймеры активны в фоне", "Chronos")
         try {
             startForeground(NOTIFICATION_ID, notification)
+            isForegroundActive = true
         } catch (e: Exception) {
+            isForegroundActive = false
             e.printStackTrace()
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_SERVICE) {
+            isForegroundActive = false
+            releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -77,8 +111,17 @@ class ChronosService : Service() {
         val title = intent?.getStringExtra("title") ?: "Chronos"
         val message = intent?.getStringExtra("message") ?: "Таймеры и дыхание работают в фоне"
         val notification = buildNotification(message, title)
-        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        notificationManager?.notify(NOTIFICATION_ID, notification)
+        if (!isForegroundActive) {
+            try {
+                startForeground(NOTIFICATION_ID, notification)
+                isForegroundActive = true
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        } else {
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            notificationManager?.notify(NOTIFICATION_ID, notification)
+        }
 
         return START_STICKY
     }
@@ -144,6 +187,7 @@ class ChronosService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
+        isForegroundActive = false
         // User swiped the app away from recent tasks list (task manager)!
         try {
             ZenSynthesizer.getInstance().stop(immediate = true)
@@ -157,6 +201,7 @@ class ChronosService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isForegroundActive = false
         releaseWakeLock()
         try {
             ZenSynthesizer.getInstance().stop(immediate = true)

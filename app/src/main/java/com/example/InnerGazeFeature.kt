@@ -593,11 +593,18 @@ suspend fun saveInnerGazeImageFromUri(
     prefix: String = "gallery"
 ): Result<String> = withContext(Dispatchers.IO) {
     try {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: return@withContext Result.failure(IllegalStateException("Не удалось прочитать выбранное изображение."))
+        val bytes = context.contentResolver.openInputStream(uri)?.use {
+            ExternalMediaIntent.readBytesWithLimit(it, ExternalMediaIntent.MAX_INNER_GAZE_LOCAL_IMAGE_BYTES)
+        } ?: return@withContext Result.failure(IllegalStateException("Не удалось прочитать выбранное изображение."))
         val bitmap = decodeDownscaledBitmap(bytes)
             ?: return@withContext Result.failure(IllegalArgumentException("Файл не является корректным изображением."))
-        val outFile = File(ensureInnerGazeDir(context), "${prefix}_${System.currentTimeMillis()}.jpg")
+        val safePrefix = ExternalMediaIntent.sanitizeFileName(prefix, "gallery")
+        val dir = ensureInnerGazeDir(context)
+        val outFile = File(dir, "${safePrefix}_${System.currentTimeMillis()}.jpg")
+        if (!ExternalMediaIntent.isFileInsideDir(outFile, dir)) {
+            bitmap.recycle()
+            return@withContext Result.failure(IllegalArgumentException("Недопустимый путь сохранения."))
+        }
         FileOutputStream(outFile).use { fos ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, 88, fos)
         }
@@ -612,7 +619,7 @@ private val innerGazeHttpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
-        .followRedirects(true)
+        .followRedirects(false)
         .build()
 }
 
@@ -620,36 +627,53 @@ suspend fun downloadInnerGazeImageFromUrl(
     context: Context,
     urlString: String
 ): Result<String> = withContext(Dispatchers.IO) {
-    val trimmed = urlString.trim()
-    if (!trimmed.startsWith("http://", ignoreCase = true) &&
-        !trimmed.startsWith("https://", ignoreCase = true)
-    ) {
+    var currentUrl = urlString.trim()
+    if (!ExternalMediaIntent.isHttpOrHttpsUrl(currentUrl)) {
         return@withContext Result.failure(IllegalArgumentException("Ссылка должна начинаться с http:// или https://"))
     }
     try {
-        val request = Request.Builder()
-            .url(trimmed)
-            .header("User-Agent", "ChronosApp/1.0")
-            .build()
-        innerGazeHttpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IllegalStateException("Ошибка загрузки: код ${response.code}"))
+        var hops = 0
+        while (hops < 4) {
+            if (!ExternalMediaIntent.isSafeRemoteImageUrl(currentUrl)) {
+                return@withContext Result.failure(IllegalArgumentException("Недопустимый или недоступный адрес изображения."))
             }
-            val body = response.body
-                ?: return@withContext Result.failure(IllegalStateException("Пустой ответ сервера."))
-            val bytes = body.bytes()
-            if (bytes.size > 15 * 1024 * 1024) {
-                return@withContext Result.failure(IllegalArgumentException("Изображение слишком большое (более 15 МБ)."))
+            val request = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", "ChronosApp/1.0")
+                .build()
+            innerGazeHttpClient.newCall(request).execute().use { response ->
+                if (response.isRedirect) {
+                    val location = response.header("Location")
+                        ?: return@withContext Result.failure(IllegalStateException("Пустой редирект сервера."))
+                    val resolved = response.request.url.resolve(location)?.toString()
+                        ?: return@withContext Result.failure(IllegalArgumentException("Некорректный редирект."))
+                    currentUrl = resolved
+                    hops++
+                    return@use
+                }
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("Ошибка загрузки: код ${response.code}"))
+                }
+                val body = response.body
+                    ?: return@withContext Result.failure(IllegalStateException("Пустой ответ сервера."))
+                val contentLength = body.contentLength()
+                if (contentLength > ExternalMediaIntent.MAX_INNER_GAZE_REMOTE_IMAGE_BYTES) {
+                    return@withContext Result.failure(IllegalArgumentException("Изображение слишком большое (более 15 МБ)."))
+                }
+                val bytes = body.byteStream().use { stream ->
+                    ExternalMediaIntent.readBytesWithLimit(stream, ExternalMediaIntent.MAX_INNER_GAZE_REMOTE_IMAGE_BYTES)
+                }
+                val bitmap = decodeDownscaledBitmap(bytes)
+                    ?: return@withContext Result.failure(IllegalArgumentException("По ссылке не найдено изображение (JPG/PNG/WebP)."))
+                val outFile = File(ensureInnerGazeDir(context), "web_${System.currentTimeMillis()}.jpg")
+                FileOutputStream(outFile).use { fos ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 88, fos)
+                }
+                bitmap.recycle()
+                return@withContext Result.success(outFile.absolutePath)
             }
-            val bitmap = decodeDownscaledBitmap(bytes)
-                ?: return@withContext Result.failure(IllegalArgumentException("По ссылке не найдено изображение (JPG/PNG/WebP)."))
-            val outFile = File(ensureInnerGazeDir(context), "web_${System.currentTimeMillis()}.jpg")
-            FileOutputStream(outFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 88, fos)
-            }
-            bitmap.recycle()
-            Result.success(outFile.absolutePath)
         }
+        Result.failure(IllegalStateException("Слишком много перенаправлений при загрузке изображения."))
     } catch (e: Exception) {
         Result.failure(e)
     }
@@ -1269,7 +1293,7 @@ fun InnerGazeSetupSettingsCard(
         if (success && !path.isNullOrBlank() && File(path).exists()) {
             addSavedCustomObject(path, InnerGazeCustomSource.CAMERA, "")
         } else if (!path.isNullOrBlank()) {
-            try { File(path).delete() } catch (_: Exception) {}
+            ExternalMediaIntent.deleteFileInsideDir(path, ensureInnerGazeDir(context))
         }
     }
 
@@ -1621,20 +1645,20 @@ fun InnerGazeSetupSettingsCard(
                                                 editingObject = item
                                                 editTitleInput = item.title
                                             },
-                                            modifier = Modifier.size(40.dp)
+                                            modifier = Modifier.size(48.dp)
                                         ) {
                                             Icon(Icons.Default.Edit, contentDescription = "Переименовать", tint = Color(0xFF9EA4B0), modifier = Modifier.size(16.dp))
                                         }
                                         IconButton(
                                             onClick = {
                                                 val remaining = customObjects.filterNot { it.id == item.id }
-                                                try { File(item.localPath).delete() } catch (_: Exception) {}
+                                                ExternalMediaIntent.deleteFileInsideDir(item.localPath, ensureInnerGazeDir(context))
                                                 onCustomObjectsChange(remaining)
                                                 if (config.activeCustomObjectId == item.id) {
                                                     onConfigChange(config.copy(activeCustomObjectId = remaining.firstOrNull()?.id))
                                                 }
                                             },
-                                            modifier = Modifier.size(40.dp)
+                                            modifier = Modifier.size(48.dp)
                                         ) {
                                             Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = Color(0xFFE57373), modifier = Modifier.size(16.dp))
                                         }

@@ -426,11 +426,17 @@ internal fun copyReminderAudioToInternalStorage(
         }
         val dir = File(context.filesDir, "reminder_audio")
         if (!dir.exists()) dir.mkdirs()
-        val safeId = reminderId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-        val destFile = File(dir, "${safeId}_${kind}.audio")
+        val safeId = ExternalMediaIntent.sanitizeFileName(reminderId, "reminder")
+        val safeKind = ExternalMediaIntent.sanitizeFileName(kind, "sound")
+        val destFile = File(dir, "${safeId}_${safeKind}.audio")
+        if (!ExternalMediaIntent.isFileInsideDir(destFile, dir)) return null
         resolver.openInputStream(uri)?.use { input ->
             FileOutputStream(destFile).use { output ->
-                input.copyTo(output)
+                ExternalMediaIntent.copyStreamWithLimit(
+                    input = input,
+                    output = output,
+                    maxBytes = ExternalMediaIntent.MAX_REMINDER_AUDIO_BYTES
+                )
             }
         } ?: return null
         destFile.absolutePath to displayName
@@ -440,12 +446,19 @@ internal fun copyReminderAudioToInternalStorage(
     }
 }
 
-internal fun deleteReminderAudioFiles(reminder: AwarenessReminder?) {
+internal fun deleteReminderAudioFiles(reminder: AwarenessReminder?, context: Context? = null) {
     if (reminder == null) return
+    val baseDir = context?.let { File(it.filesDir, "reminder_audio") }
     listOfNotNull(reminder.customSoundPath, reminder.customMelodyPath).forEach { path ->
         try {
-            val f = File(path)
-            if (f.exists()) f.delete()
+            if (baseDir != null) {
+                ExternalMediaIntent.deleteFileInsideDir(path, baseDir)
+            } else {
+                val f = File(path)
+                if (f.parentFile?.name == "reminder_audio" && f.exists() && f.isFile) {
+                    f.delete()
+                }
+            }
         } catch (_: Exception) {}
     }
 }

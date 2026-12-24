@@ -324,8 +324,12 @@ internal fun TrackInfoDialog(
                             OutlinedButton(
                                 onClick = {
                                     try {
-                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(track.path))
-                                        context.startActivity(intent)
+                                        if (ExternalMediaIntent.isHttpOrHttpsUrl(track.path)) {
+                                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(track.path.trim()))
+                                            context.startActivity(intent)
+                                        } else {
+                                            Toast.makeText(context, "Некорректная ссылка", Toast.LENGTH_SHORT).show()
+                                        }
                                     } catch (_: Exception) {
                                         Toast.makeText(context, "Не удалось открыть ссылку", Toast.LENGTH_SHORT).show()
                                     }

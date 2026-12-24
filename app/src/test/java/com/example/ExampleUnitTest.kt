@@ -1981,6 +1981,101 @@ class ExampleUnitTest {
     assertEquals(240, restored.dualOutputSpeakerDelayMs)
     assertEquals(0.65f, restored.dualOutputSpeakerVolume, 0.001f)
   }
+
+  @Test
+  fun compass_normalizesSmoothsAndMapsRussianCardinals() {
+    assertEquals(0f, normalizeAzimuthDeg(360f), 0.001f)
+    assertEquals(350f, normalizeAzimuthDeg(-10f), 0.001f)
+    assertEquals(15f, normalizeAzimuthDeg(375f), 0.001f)
+
+    // Shortest-arc smoothing crosses 355 -> 5 through 0, not backward through 180
+    val crossedUp = smoothAzimuthDeg(355f, 5f, alpha = 0.5f)
+    assertEquals(0f, crossedUp, 0.01f)
+    val crossedDown = smoothAzimuthDeg(5f, 355f, alpha = 0.5f)
+    assertEquals(0f, crossedDown, 0.01f)
+
+    assertEquals("С", azimuthToRussianCardinal(0f))
+    assertEquals("С", azimuthToRussianCardinal(355f))
+    assertEquals("СВ", azimuthToRussianCardinal(45f))
+    assertEquals("В", azimuthToRussianCardinal(90f))
+    assertEquals("ЮВ", azimuthToRussianCardinal(135f))
+    assertEquals("Ю", azimuthToRussianCardinal(180f))
+    assertEquals("ЮЗ", azimuthToRussianCardinal(225f))
+    assertEquals("З", azimuthToRussianCardinal(270f))
+    assertEquals("СЗ", azimuthToRussianCardinal(315f))
+
+    assertEquals("Север", azimuthToRussianFullCardinal(2f))
+    assertEquals("Юг", azimuthToRussianFullCardinal(182f))
+    assertFalse(formatCompassAccuracy(3).second)
+    assertTrue(formatCompassAccuracy(1).second)
+    assertTrue(formatCompassAccuracy(0).second)
+  }
+
+  @Test
+  fun auditSecurityHelpers_confinePathsSanitizeNamesAndBlockUnsafeUrls() {
+    // Playlist entry validation: allow valid radio/media entries, block app-private/system/traversal paths
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("https://stream.example.com/radio.mp3"))
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("http://stream.example.com:8000/live"))
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("content://media/external/audio/media/42"))
+    assertTrue(ExternalMediaIntent.isAllowedPlaylistEntry("/storage/emulated/0/Music/track.mp3"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("/data/data/com.romanmod.chronos/files/local_tracks.txt"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("/data/user/0/com.romanmod.chronos/shared_prefs/chronos_settings.xml"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("file:///data/data/com.romanmod.chronos/files/local_tracks.txt"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("/storage/emulated/0/Music/../../etc/passwd"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("file:///storage/emulated/0/../data/secret"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("javascript:alert(1)"))
+    assertFalse(ExternalMediaIntent.isAllowedPlaylistEntry("intent://evil"))
+
+    // Filename sanitization
+    assertEquals("track_1_.mp3", ExternalMediaIntent.sanitizeFileName("../../evil/track|1?.mp3"))
+    assertEquals("audio_track", ExternalMediaIntent.sanitizeFileName("..."))
+    assertTrue(ExternalMediaIntent.sanitizeFileName("a".repeat(250) + ".mp3").length <= 120)
+
+    // File confinement & confined deletion
+    val root = java.nio.file.Files.createTempDirectory("chronos_audit_test").toFile()
+    try {
+      val musicDir = java.io.File(root, "music").apply { mkdirs() }
+      val insideFile = java.io.File(musicDir, "song.mp3").apply { writeText("audio") }
+      val outsideFile = java.io.File(root, "secret.txt").apply { writeText("keep") }
+      val prefixTrickDir = java.io.File(root, "music_evil").apply { mkdirs() }
+      val prefixTrickFile = java.io.File(prefixTrickDir, "other.mp3").apply { writeText("keep") }
+
+      assertTrue(ExternalMediaIntent.isFileInsideDir(insideFile, musicDir))
+      assertFalse(ExternalMediaIntent.isFileInsideDir(outsideFile, musicDir))
+      assertFalse(ExternalMediaIntent.isFileInsideDir(prefixTrickFile, musicDir))
+      assertFalse(ExternalMediaIntent.deleteFileInsideDir(outsideFile.absolutePath, musicDir))
+      assertFalse(ExternalMediaIntent.deleteFileInsideDir(prefixTrickFile.absolutePath, musicDir))
+      assertTrue(outsideFile.exists())
+      assertTrue(prefixTrickFile.exists())
+      assertTrue(ExternalMediaIntent.deleteFileInsideDir(insideFile.absolutePath, musicDir))
+      assertFalse(insideFile.exists())
+    } finally {
+      root.deleteRecursively()
+    }
+
+    // Bounded stream copy / read
+    val small = "hello".toByteArray()
+    val copied = ExternalMediaIntent.readBytesWithLimit(java.io.ByteArrayInputStream(small), 10L)
+    assertArrayEquals(small, copied)
+    var exceeded = false
+    try {
+      ExternalMediaIntent.readBytesWithLimit(java.io.ByteArrayInputStream(ByteArray(32)), 16L)
+    } catch (_: IllegalArgumentException) {
+      exceeded = true
+    }
+    assertTrue("Expected stream limiter to reject oversized input", exceeded)
+
+    // Remote image URL guard blocks loopback/metadata/non-http schemes
+    assertFalse(ExternalMediaIntent.isSafeRemoteImageUrl("http://127.0.0.1/img.png"))
+    assertFalse(ExternalMediaIntent.isSafeRemoteImageUrl("http://localhost:8080/img.png"))
+    assertFalse(ExternalMediaIntent.isSafeRemoteImageUrl("http://169.254.169.254/latest/meta-data/"))
+    assertFalse(ExternalMediaIntent.isSafeRemoteImageUrl("http://0.0.0.0/img.png"))
+    assertFalse(ExternalMediaIntent.isSafeRemoteImageUrl("file:///etc/passwd"))
+    assertFalse(ExternalMediaIntent.isSafeRemoteImageUrl("javascript:alert(1)"))
+
+    // Storage field sanitization strips delimiters
+    assertEquals("Song Title", ExternalMediaIntent.sanitizeStorageField("Song|Title\n"))
+  }
 }
 
 

@@ -543,7 +543,14 @@ data class LocalPlaylist(
 
 fun saveTracksToInternal(context: android.content.Context, tracks: List<LocalTrack>) {
     val file = java.io.File(context.filesDir, "local_tracks.txt")
-    val content = tracks.joinToString("\n") { "${it.id}|${it.title}|${it.artist}|${it.path}|${it.durationMs}|${it.format}" }
+    val content = tracks.joinToString("\n") {
+        val safeId = ExternalMediaIntent.sanitizeStorageField(it.id)
+        val safeTitle = ExternalMediaIntent.sanitizeStorageField(it.title)
+        val safeArtist = ExternalMediaIntent.sanitizeStorageField(it.artist)
+        val safePath = it.path.replace('|', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+        val safeFormat = ExternalMediaIntent.sanitizeStorageField(it.format)
+        "$safeId|$safeTitle|$safeArtist|$safePath|${it.durationMs}|$safeFormat"
+    }
     file.writeText(content)
 }
 
@@ -574,7 +581,12 @@ fun loadTracksFromInternal(context: android.content.Context): List<LocalTrack> {
 fun savePlaylistsToInternal(context: android.content.Context, playlists: List<LocalPlaylist>) {
     val file = java.io.File(context.filesDir, "local_playlists.txt")
     val content = playlists.joinToString("\n") { playlist ->
-        "${playlist.name}|${playlist.trackIds.joinToString(",")}"
+        val safeName = ExternalMediaIntent.sanitizeStorageField(playlist.name)
+        val safeIds = playlist.trackIds
+            .map { it.replace('|', ' ').replace(',', ' ').replace('\n', ' ').replace('\r', ' ').trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(",")
+        "$safeName|$safeIds"
     }
     file.writeText(content)
 }
@@ -944,7 +956,7 @@ class ChronosViewModel : ViewModel() {
         _stopwatchRunning.value = true
         emitPlayFeedback(ChronosTab.STOPWATCH)
         lastStopwatchTickTime = System.currentTimeMillis()
-        stopwatchJob = kotlinx.coroutines.GlobalScope.launch(Dispatchers.Default) {
+        stopwatchJob = viewModelScope.launch(Dispatchers.Default) {
             while (_stopwatchRunning.value) {
                 val now = System.currentTimeMillis()
                 val delta = now - lastStopwatchTickTime
@@ -997,7 +1009,7 @@ class ChronosViewModel : ViewModel() {
         _timerOnComplete.value = false
         emitPlayFeedback(ChronosTab.TIMER)
         lastTimerTickTime = System.currentTimeMillis()
-        timerJob = kotlinx.coroutines.GlobalScope.launch(Dispatchers.Default) {
+        timerJob = viewModelScope.launch(Dispatchers.Default) {
             while (_timerRunning.value) {
                 val now = System.currentTimeMillis()
                 val delta = now - lastTimerTickTime
@@ -1713,6 +1725,17 @@ class ChronosViewModel : ViewModel() {
         _isBellyBreathingOpen.value = false
     }
 
+    private val _isCompassOpen = MutableStateFlow(false)
+    val isCompassOpen: StateFlow<Boolean> = _isCompassOpen.asStateFlow()
+
+    fun openCompass() {
+        _isCompassOpen.value = true
+    }
+
+    fun closeCompass() {
+        _isCompassOpen.value = false
+    }
+
     fun initBellyBreathing(context: android.content.Context) {
         if (bellyInitialized) return
         bellyInitialized = true
@@ -2224,15 +2247,17 @@ class ChronosViewModel : ViewModel() {
         audioBeaconJob?.cancel()
         _isAudioBeaconBroadcasting.value = true
         audioBeaconJob = viewModelScope.launch(Dispatchers.IO) {
+            var toneGen: android.media.ToneGenerator? = null
             try {
-                val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 95)
+                toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 95)
                 while (_isAudioBeaconBroadcasting.value) {
                     toneGen.startTone(android.media.ToneGenerator.TONE_PROP_PROMPT, 60)
                     delay(1000)
                 }
-                toneGen.release()
             } catch (e: Exception) {
                 _isAudioBeaconBroadcasting.value = false
+            } finally {
+                try { toneGen?.release() } catch (_: Exception) {}
             }
         }
     }
@@ -2588,9 +2613,15 @@ class ChronosViewModel : ViewModel() {
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                             cameraManager.setTorchMode(cameraId, true)
                             delay(40)
-                            cameraManager.setTorchMode(cameraId, false)
                         }
-                    } catch (e: Exception) {}
+                    } catch (e: Exception) {
+                    } finally {
+                        try {
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                cameraManager.setTorchMode(cameraId, false)
+                            }
+                        } catch (_: Exception) {}
+                    }
                 }
 
                 delay(1000)
@@ -3303,6 +3334,7 @@ class ChronosViewModel : ViewModel() {
     }
 
     private var streamSlewJob: kotlinx.coroutines.Job? = null
+    private var streamResumeJob: kotlinx.coroutines.Job? = null
 
     fun reconnectCurrentTrack(context: android.content.Context) {
         val idx = _currentTrackIndex.value
@@ -3331,22 +3363,27 @@ class ChronosViewModel : ViewModel() {
             if (deltaMs > 0) {
                 if (deltaMs <= 300L && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                     streamSlewJob?.cancel()
-                    streamSlewJob = kotlinx.coroutines.GlobalScope.launch(Dispatchers.Main) {
+                    streamSlewJob = viewModelScope.launch(Dispatchers.Main) {
                         try {
                             val baseSpeed = _syncPlaybackSpeed.value
                             mp.playbackParams = mp.playbackParams.setSpeed(baseSpeed * 0.85f)
                             val duration = (deltaMs / 0.15f).toLong().coerceIn(50L, 4000L)
                             delay(duration)
-                            mp.playbackParams = mp.playbackParams.setSpeed(baseSpeed)
+                            if (musicPlayer === mp) {
+                                mp.playbackParams = mp.playbackParams.setSpeed(baseSpeed)
+                            }
                         } catch (e: Exception) {}
                     }
                 } else {
                     try {
+                        streamResumeJob?.cancel()
                         mp.pause()
-                        kotlinx.coroutines.GlobalScope.launch(Dispatchers.Main) {
+                        streamResumeJob = viewModelScope.launch(Dispatchers.Main) {
                             delay(deltaMs.coerceIn(10L, 5000L))
                             try {
-                                mp.start()
+                                if (_isPlayingMusic.value && musicPlayer === mp) {
+                                    mp.start()
+                                }
                             } catch (e: Exception) {}
                         }
                     } catch (e: Exception) {}
@@ -3354,14 +3391,16 @@ class ChronosViewModel : ViewModel() {
             } else {
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                     streamSlewJob?.cancel()
-                    streamSlewJob = kotlinx.coroutines.GlobalScope.launch(Dispatchers.Main) {
+                    streamSlewJob = viewModelScope.launch(Dispatchers.Main) {
                         try {
                             val baseSpeed = _syncPlaybackSpeed.value
                             val boostSpeed = (baseSpeed * 1.15f).coerceAtMost(1.5f)
                             mp.playbackParams = mp.playbackParams.setSpeed(boostSpeed)
                             val duration = ((-deltaMs) / 0.15f).toLong().coerceIn(50L, 5000L)
                             delay(duration)
-                            mp.playbackParams = mp.playbackParams.setSpeed(baseSpeed)
+                            if (musicPlayer === mp) {
+                                mp.playbackParams = mp.playbackParams.setSpeed(baseSpeed)
+                            }
                         } catch (e: Exception) {}
                     }
                 }
@@ -3413,11 +3452,18 @@ class ChronosViewModel : ViewModel() {
     }
 
     fun playSyncClickBeep(highPitch: Boolean = false) {
-        try {
-            val tone = if (highPitch) android.media.ToneGenerator.TONE_PROP_PROMPT else android.media.ToneGenerator.TONE_PROP_BEEP
-            val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 85)
-            toneGen.startTone(tone, 70)
-        } catch (e: Exception) {}
+        viewModelScope.launch(Dispatchers.IO) {
+            var toneGen: android.media.ToneGenerator? = null
+            try {
+                val tone = if (highPitch) android.media.ToneGenerator.TONE_PROP_PROMPT else android.media.ToneGenerator.TONE_PROP_BEEP
+                toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 85)
+                toneGen.startTone(tone, 70)
+                delay(180L)
+            } catch (_: Exception) {
+            } finally {
+                try { toneGen?.release() } catch (_: Exception) {}
+            }
+        }
     }
 
     fun startCountdownSync(context: android.content.Context) {
@@ -3541,41 +3587,58 @@ class ChronosViewModel : ViewModel() {
         for (uri in uris) {
             try {
                 val originalName = getFilenameFromUri(context, uri)
-                val cleanName = originalName.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                val cleanName = ExternalMediaIntent.sanitizeFileName(originalName, "audio_track")
                 val importedAtMs = System.currentTimeMillis()
                 val destFile = java.io.File(musicDir, "${importedAtMs}_$cleanName")
-                context.contentResolver.openInputStream(uri)?.use { input ->
+                if (!ExternalMediaIntent.isFileInsideDir(destFile, musicDir)) continue
+                val copiedBytes = context.contentResolver.openInputStream(uri)?.use { input ->
                     destFile.outputStream().use { output ->
-                        input.copyTo(output)
+                        ExternalMediaIntent.copyStreamWithLimit(
+                            input = input,
+                            output = output,
+                            maxBytes = ExternalMediaIntent.MAX_MUSIC_FILE_BYTES
+                        )
                     }
+                } ?: 0L
+                if (copiedBytes <= 0L) {
+                    ExternalMediaIntent.deleteFileInsideDir(destFile.absolutePath, musicDir)
+                    continue
                 }
                 
                 // Get duration and release/file date
                 var duration = 0L
                 var metaDateMs: Long? = null
+                var retriever: android.media.MediaMetadataRetriever? = null
                 try {
-                    val retriever = android.media.MediaMetadataRetriever()
+                    retriever = android.media.MediaMetadataRetriever()
                     retriever.setDataSource(destFile.absolutePath)
                     val time = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
                     duration = time?.toLongOrNull() ?: 0L
                     val metaDate = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DATE)
                     val metaYear = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_YEAR)
                     metaDateMs = parseTrackDateTimestampMs(metaDate, metaYear)
-                    retriever.release()
                 } catch (e: Exception) {
+                    var mp: android.media.MediaPlayer? = null
                     try {
-                        val mp = android.media.MediaPlayer()
+                        mp = android.media.MediaPlayer()
                         mp.setDataSource(destFile.absolutePath)
                         mp.prepare()
                         duration = mp.duration.toLong()
-                        mp.release()
-                    } catch (ex: Exception) {}
+                    } catch (_: Exception) {
+                    } finally {
+                        try { mp?.release() } catch (_: Exception) {}
+                    }
+                } finally {
+                    try { retriever?.release() } catch (_: Exception) {}
                 }
                 val resolvedDateMs = metaDateMs ?: tryReadSourceModifiedMs(context, uri)
                 val sourceLocation = formatReadableSourceLocation(uri.toString())
 
-                val title = originalName.substringBeforeLast(".")
-                val ext = originalName.substringAfterLast(".").uppercase()
+                val title = ExternalMediaIntent.sanitizeStorageField(
+                    originalName.substringBeforeLast(".", missingDelimiterValue = originalName)
+                )
+                val rawExt = originalName.substringAfterLast(".", missingDelimiterValue = "MP3").uppercase().take(8)
+                val ext = ExternalMediaIntent.sanitizeStorageField(rawExt.ifBlank { "MP3" })
                 val newId = java.util.UUID.randomUUID().toString()
 
                 val newTrack = LocalTrack(
@@ -3761,7 +3824,7 @@ class ChronosViewModel : ViewModel() {
 
     private fun startProgressUpdate() {
         musicProgressJob?.cancel()
-        musicProgressJob = kotlinx.coroutines.GlobalScope.launch(Dispatchers.Main) {
+        musicProgressJob = viewModelScope.launch(Dispatchers.Main) {
             while (_isPlayingMusic.value) {
                 try {
                     musicPlayer?.let {
@@ -3782,6 +3845,8 @@ class ChronosViewModel : ViewModel() {
 
     fun pauseMusic() {
         speakerEchoDelayJob?.cancel()
+        streamSlewJob?.cancel()
+        streamResumeJob?.cancel()
         try {
             musicPlayer?.pause()
         } catch (e: Exception) {}
@@ -3976,12 +4041,8 @@ class ChronosViewModel : ViewModel() {
     fun deleteTrack(context: android.content.Context, trackId: String) {
         val trackToDelete = _localTracks.value.find { it.id == trackId }
         if (trackToDelete != null) {
-            try {
-                val file = java.io.File(trackToDelete.path)
-                if (file.exists()) {
-                    file.delete()
-                }
-            } catch (e: Exception) {}
+            val musicDir = java.io.File(context.filesDir, "music")
+            ExternalMediaIntent.deleteFileInsideDir(trackToDelete.path, musicDir)
         }
         
         val updatedTracks = _localTracks.value.filter { it.id != trackId }
@@ -4149,8 +4210,11 @@ class ChronosViewModel : ViewModel() {
                 if (!musicDir.exists()) {
                     musicDir.mkdirs()
                 }
-                val cleanName = filename.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+                val cleanName = ExternalMediaIntent.sanitizeFileName(filename, "audio_track")
                 val destFile = java.io.File(musicDir, "${System.currentTimeMillis()}_$cleanName")
+                if (!ExternalMediaIntent.isFileInsideDir(destFile, musicDir)) {
+                    throw IllegalArgumentException("Недопустимый путь сохранения аудиофайла")
+                }
 
                 var copied = false
                 if (uri.scheme == "http" || uri.scheme == "https") {
@@ -4158,14 +4222,18 @@ class ChronosViewModel : ViewModel() {
                 } else {
                     appContext.contentResolver.openInputStream(uri)?.use { input ->
                         destFile.outputStream().use { output ->
-                            input.copyTo(output)
+                            ExternalMediaIntent.copyStreamWithLimit(
+                                input = input,
+                                output = output,
+                                maxBytes = ExternalMediaIntent.MAX_MUSIC_FILE_BYTES
+                            )
                         }
                         copied = destFile.exists() && destFile.length() > 0L
                     }
                 }
 
                 if (!copied && uri.scheme != "http" && uri.scheme != "https") {
-                    ExternalMediaIntent.deleteFileSafely(destFile.absolutePath)
+                    ExternalMediaIntent.deleteFileInsideDir(destFile.absolutePath, musicDir)
                 }
 
                 val targetPath = when {
@@ -4188,8 +4256,9 @@ class ChronosViewModel : ViewModel() {
                 var metaArtist: String? = null
                 var metaDateMs: Long? = null
                 if (copied) {
+                    var retriever: android.media.MediaMetadataRetriever? = null
                     try {
-                        val retriever = android.media.MediaMetadataRetriever()
+                        retriever = android.media.MediaMetadataRetriever()
                         retriever.setDataSource(destFile.absolutePath)
                         duration = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                         metaTitle = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
@@ -4197,8 +4266,9 @@ class ChronosViewModel : ViewModel() {
                         val metaDate = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DATE)
                         val metaYear = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_YEAR)
                         metaDateMs = parseTrackDateTimestampMs(metaDate, metaYear)
-                        retriever.release()
                     } catch (_: Exception) {
+                    } finally {
+                        try { retriever?.release() } catch (_: Exception) {}
                     }
                 }
                 val resolvedDateMs = metaDateMs ?: tryReadSourceModifiedMs(appContext, uri)
@@ -4290,6 +4360,9 @@ class ChronosViewModel : ViewModel() {
         stopwatchJob?.cancel()
         timerJob?.cancel()
         musicProgressJob?.cancel()
+        streamSlewJob?.cancel()
+        streamResumeJob?.cancel()
+        syncCountdownJob?.cancel()
         stopAudioBeacon()
         stopMicListening()
         stopBleBeacon()
@@ -4325,7 +4398,11 @@ fun copyUriToInternalStorage(context: android.content.Context, uri: android.net.
         val destFile = java.io.File(context.filesDir, "custom_ambient_track.mp3")
         resolver.openInputStream(uri)?.use { inputStream ->
             java.io.FileOutputStream(destFile).use { outputStream ->
-                inputStream.copyTo(outputStream)
+                ExternalMediaIntent.copyStreamWithLimit(
+                    input = inputStream,
+                    output = outputStream,
+                    maxBytes = ExternalMediaIntent.MAX_AMBIENT_OR_CHIME_BYTES
+                )
             }
         }
         return destFile
@@ -4385,7 +4462,11 @@ fun copyChimeUriToInternalStorage(context: android.content.Context, uri: android
         val destFile = java.io.File(context.filesDir, "custom_transition_track.mp3")
         resolver.openInputStream(uri)?.use { inputStream ->
             java.io.FileOutputStream(destFile).use { outputStream ->
-                inputStream.copyTo(outputStream)
+                ExternalMediaIntent.copyStreamWithLimit(
+                    input = inputStream,
+                    output = outputStream,
+                    maxBytes = ExternalMediaIntent.MAX_AMBIENT_OR_CHIME_BYTES
+                )
             }
         }
         return destFile
@@ -4416,7 +4497,11 @@ fun copyAmbientUriToInternalStorage(context: android.content.Context, uri: andro
         val destFile = java.io.File(context.filesDir, "custom_ambient_track.mp3")
         resolver.openInputStream(uri)?.use { inputStream ->
             java.io.FileOutputStream(destFile).use { outputStream ->
-                inputStream.copyTo(outputStream)
+                ExternalMediaIntent.copyStreamWithLimit(
+                    input = inputStream,
+                    output = outputStream,
+                    maxBytes = ExternalMediaIntent.MAX_AMBIENT_OR_CHIME_BYTES
+                )
             }
         }
         return destFile
@@ -4907,8 +4992,9 @@ fun ChronosApp(
     val timerOnCompleteState by viewModel.timerOnComplete.collectAsStateWithLifecycle()
     LaunchedEffect(timerOnCompleteState) {
         if (timerOnCompleteState) {
+            var toneGen: android.media.ToneGenerator? = null
             try {
-                val toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_ALARM, 95)
+                toneGen = android.media.ToneGenerator(android.media.AudioManager.STREAM_ALARM, 95)
                 toneGen.startTone(android.media.ToneGenerator.TONE_CDMA_ALERT_NETWORK_LITE, 800)
                 if (rootVibrator != null && rootVibrator.hasVibrator()) {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -4918,8 +5004,11 @@ fun ChronosApp(
                         rootVibrator.vibrate(500L)
                     }
                 }
+                kotlinx.coroutines.delay(950L)
             } catch (e: Exception) {
                 e.printStackTrace()
+            } finally {
+                try { toneGen?.release() } catch (_: Exception) {}
             }
         }
     }
@@ -5029,6 +5118,7 @@ fun ChronosApp(
     val awarenessReminders by viewModel.awarenessReminders.collectAsStateWithLifecycle()
     val activeReminderPopup by viewModel.activeReminderPopup.collectAsStateWithLifecycle()
     val isBellyBreathingOpen by viewModel.isBellyBreathingOpen.collectAsStateWithLifecycle()
+    val isCompassOpen by viewModel.isCompassOpen.collectAsStateWithLifecycle()
     val bellyHistoryByGuide by viewModel.bellyHistoryByGuide.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
@@ -5130,6 +5220,12 @@ fun ChronosApp(
             viewModel = viewModel,
             onClose = { viewModel.closeBellyBreathing() },
             isInPipMode = isInPipMode
+        )
+    }
+
+    if (isCompassOpen) {
+        ChronosCompassDialog(
+            onClose = { viewModel.closeCompass() }
         )
     }
 
@@ -5547,6 +5643,26 @@ fun ChronosApp(
                         unselectedTextColor = Color(0xFF00E5C4)
                     ),
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp).testTag("drawer_belly_item")
+                )
+
+                NavigationDrawerItem(
+                    label = { Text("Компас", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold) },
+                    selected = isCompassOpen,
+                    onClick = {
+                        coroutineScope.launch {
+                            drawerState.close()
+                            viewModel.openCompass()
+                        }
+                    },
+                    icon = { Icon(Icons.Default.Explore, contentDescription = "Компас", tint = Color(0xFF00FFCC)) },
+                    colors = NavigationDrawerItemDefaults.colors(
+                        selectedContainerColor = Color(0xFF102826),
+                        selectedIconColor = Color(0xFF00FFCC),
+                        selectedTextColor = Color(0xFF00FFCC),
+                        unselectedIconColor = Color(0xFF00FFCC),
+                        unselectedTextColor = Color(0xFF00FFCC)
+                    ),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp).testTag("drawer_compass_item")
                 )
 
                 NavigationDrawerItem(
@@ -6561,6 +6677,7 @@ fun StopwatchScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     val sharedPreferences = remember(context) { context.getSharedPreferences("chronos_settings", android.content.Context.MODE_PRIVATE) }
     val synth = remember { ZenSynthesizer.getInstance() }
+    val stopwatchUiScope = rememberCoroutineScope()
 
     var customAudioName by remember { mutableStateOf(sharedPreferences.getString("custom_transition_display_name", null)) }
     var isSignalSettingsExpanded by rememberSaveable { mutableStateOf(false) }
@@ -7388,7 +7505,7 @@ fun StopwatchScreen(
                                                         viewModel.setStopwatchFlashBlink(newValue)
                                                         sharedPreferences.edit().putBoolean("stopwatch_flash_blink", newValue).apply()
                                                         if (newValue) {
-                                                            kotlinx.coroutines.GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                                            stopwatchUiScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                                                                 try {
                                                                     val cameraManager = context.getSystemService(android.content.Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
                                                                     val cameraId = cameraManager?.cameraIdList?.firstOrNull()
@@ -16149,7 +16266,7 @@ fun LocalMusicPlayerScreen(viewModel: ChronosViewModel) {
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetMultipleContents()
     ) { uris ->
-        if (uris != null && uris.isNotEmpty()) {
+        if (uris.isNotEmpty()) {
             viewModel.importMusicTracks(context, uris)
         }
     }
